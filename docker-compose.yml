@@ -1,0 +1,12 @@
+services:
+  blender-vm-worker:
+    build:
+      context: ./vm
+      dockerfile: Dockerfile
+    ports:
+      - "6080:6080" # Live noVNC stream in browser
+      - "8080:8080" # Computer Use + Blender MCP HTTP control API
+    environment:
+      - DOCKER_VM_WORKER_SECRET=${DOCKER_VM_WORKER_SECRET:-}
+      - NOVNC_PUBLIC_URL=http://localhost:6080/vnc.html?autoconnect=true&resize=scale
+    shm_size: "1gb"

@@ -1,0 +1,5 @@
+# E2B Custom Template manifest (used with `e2b template build` inside `./vm`)
+dockerfile = "e2b.Dockerfile"
+template_name = "blender-builder-desktop"
+memory_mb = 2048
+cpu_count = 2
