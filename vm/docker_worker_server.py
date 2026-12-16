@@ -11,10 +11,12 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shutil
 import subprocess
 import time
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlparse
+import uuid
 
 from mcp_cli import call_mcp
 
@@ -86,6 +88,86 @@ def _run_xdotool(args: List[str]) -> str:
     if completed.returncode != 0:
         raise RuntimeError(completed.stderr.strip() or f"xdotool exited with {completed.returncode}")
     return completed.stdout.strip()
+
+
+def _run_opencode(
+    prompt: str,
+    model: str,
+    proxy_base_url: str,
+    proxy_token: str,
+    timeout_sec: float | None = None,
+) -> Dict[str, Any]:
+    ensure_desktop_and_blender()
+    run_dir = f"/tmp/opencode-run-{uuid.uuid4().hex[:12]}"
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    try:
+        agents_src = "/opt/blender-builder/AGENTS.md"
+        if os.path.exists(agents_src):
+            shutil.copyfile(agents_src, os.path.join(run_dir, "AGENTS.md"))
+
+        config = {
+            "$schema": "https://opencode.ai/config.json",
+            "model": f"blender-proxy/{model}",
+            "provider": {
+                "blender-proxy": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Blender VM Secure Proxy",
+                    "options": {
+                        "baseURL": proxy_base_url,
+                        "apiKey": "{env:OPENCODE_PROXY_TOKEN}",
+                    },
+                    "models": {
+                        model: {"name": model},
+                    },
+                }
+            },
+            "mcp": {
+                "blender": {
+                    "type": "local",
+                    "enabled": True,
+                    "command": ["python3", "/opt/blender-builder/blender_mcp_stdio.py"],
+                }
+            },
+            "permission": {
+                "bash": {
+                    "sudo *": "deny",
+                    "rm -rf /*": "deny",
+                }
+            },
+        }
+        config_path = os.path.join(run_dir, "opencode.json")
+        fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(config, fh, indent=2)
+
+        env = os.environ.copy()
+        env["OPENCODE_PROXY_TOKEN"] = proxy_token
+        env["BLENDER_MCP_HOST"] = "127.0.0.1"
+        env["BLENDER_MCP_PORT"] = "9876"
+
+        run_kwargs: Dict[str, Any] = {
+            "cwd": run_dir,
+            "env": env,
+            "capture_output": True,
+            "text": True,
+        }
+        if timeout_sec is not None and timeout_sec > 0:
+            run_kwargs["timeout"] = timeout_sec
+
+        completed = subprocess.run(
+            ["opencode", "run", "--model", f"blender-proxy/{model}", prompt],
+            **run_kwargs,
+        )
+        stdout = (completed.stdout or "").replace(proxy_token, "[REDACTED]")
+        stderr = (completed.stderr or "").replace(proxy_token, "[REDACTED]")
+        return {
+            "status": "ok" if completed.returncode == 0 else "error",
+            "exitCode": completed.returncode,
+            "output": stdout.strip(),
+            "stderr": stderr.strip(),
+        }
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 class WorkerHandler(BaseHTTPRequestHandler):
@@ -161,6 +243,33 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 ensure_desktop_and_blender()
                 resp = call_mcp({"command": body.get("command"), "params": body.get("params") or {}})
                 self._send_json(200, resp)
+                return
+
+            if self.path == "/opencode":
+                prompt = str(body.get("prompt") or "").strip()
+                model = str(body.get("model") or "").strip()
+                proxy_base_url = str(body.get("proxyBaseUrl") or "").strip()
+                proxy_token = str(body.get("proxyToken") or "").strip()
+                raw_timeout_ms = body.get("timeoutMs")
+                timeout_sec = (
+                    float(raw_timeout_ms) / 1000.0
+                    if raw_timeout_ms is not None and float(raw_timeout_ms) > 0
+                    else None
+                )
+                if not prompt or not model or not proxy_base_url or not proxy_token:
+                    self._send_json(
+                        400,
+                        {"error": "prompt, model, proxyBaseUrl, and proxyToken are required"},
+                    )
+                    return
+                res = _run_opencode(
+                    prompt=prompt,
+                    model=model,
+                    proxy_base_url=proxy_base_url,
+                    proxy_token=proxy_token,
+                    timeout_sec=timeout_sec,
+                )
+                self._send_json(200, res)
                 return
 
             if self.path == "/mouse":

@@ -9,7 +9,6 @@ import { connectBlenderSandbox, createBlenderSandbox } from '@/lib/sandbox';
 import type { BuilderMode } from '@/lib/skills-loader';
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 300;
 
 interface StreamRequestBody {
   prompt?: string;

@@ -11,6 +11,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
+    unzip \
     wget \
     xz-utils \
     python3 \
@@ -38,13 +40,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -f /tmp/blender.tar.xz \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+RUN --mount=type=secret,id=host_ca \
+    if [ -s /run/secrets/host_ca ]; then export SSL_CERT_FILE=/run/secrets/host_ca; fi \
+    && curl -fsSL https://opencode.ai/install | bash -s -- --version 1.19.6 --no-modify-path \
+    && OPENCODE_BIN="$(command -v opencode || echo /root/.opencode/bin/opencode)" \
+    && cp "$OPENCODE_BIN" /usr/local/bin/opencode \
+    && chmod 755 /usr/local/bin/opencode
+
 WORKDIR /opt/blender-builder
 RUN mkdir -p /tmp/exports
 
 COPY blender_mcp_addon.py /opt/blender-builder/blender_mcp_addon.py
+COPY pbr_textures.py /opt/blender-builder/pbr_textures.py
 COPY mcp_cli.py /opt/blender-builder/mcp_cli.py
+COPY blender_mcp_stdio.py /opt/blender-builder/blender_mcp_stdio.py
+COPY opencode-workspace/AGENTS.md /opt/blender-builder/AGENTS.md
 COPY docker_worker_server.py /opt/blender-builder/docker_worker_server.py
-RUN chmod +x /opt/blender-builder/mcp_cli.py /opt/blender-builder/docker_worker_server.py
+RUN chmod +x /opt/blender-builder/mcp_cli.py /opt/blender-builder/blender_mcp_stdio.py /opt/blender-builder/docker_worker_server.py
 
 EXPOSE 6080 8080
 

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Sandbox, CommandExitError } from '@e2b/desktop';
@@ -5,12 +6,18 @@ import {
   BlenderSandbox,
   KeyboardActionParams,
   MouseActionParams,
+  OpenCodeRunParams,
+  OpenCodeRunResult,
 } from './types';
 
 const REMOTE_DIR = '/tmp/blender-builder';
 const REMOTE_ADDON = `${REMOTE_DIR}/blender_mcp_addon.py`;
 const REMOTE_CLI = `${REMOTE_DIR}/mcp_cli.py`;
+const REMOTE_MCP_STDIO = `${REMOTE_DIR}/blender_mcp_stdio.py`;
+const REMOTE_AGENTS_MD = `${REMOTE_DIR}/AGENTS.md`;
 const PREBAKED_CLI = '/opt/blender-builder/mcp_cli.py';
+const PREBAKED_MCP_STDIO = '/opt/blender-builder/blender_mcp_stdio.py';
+const PREBAKED_AGENTS_MD = '/opt/blender-builder/AGENTS.md';
 const EXPORT_DIR = '/tmp/exports';
 
 function getSandboxTimeoutMs(): number {
@@ -143,6 +150,10 @@ export class E2bBlenderSandbox implements BlenderSandbox {
       path.join(localVmDir, 'blender_mcp_addon.py'),
       'utf-8'
     );
+    const pbrCode = fs.readFileSync(
+      path.join(localVmDir, 'pbr_textures.py'),
+      'utf-8'
+    );
     const cliCode = fs.readFileSync(
       path.join(localVmDir, 'mcp_cli.py'),
       'utf-8'
@@ -152,6 +163,7 @@ export class E2bBlenderSandbox implements BlenderSandbox {
     await this.desktop.files.makeDir(EXPORT_DIR);
     await this.desktop.files.write([
       { path: REMOTE_ADDON, data: addonCode },
+      { path: `${REMOTE_DIR}/pbr_textures.py`, data: pbrCode },
       { path: REMOTE_CLI, data: cliCode },
     ]);
     this.cliPath = REMOTE_CLI;
@@ -301,6 +313,145 @@ export class E2bBlenderSandbox implements BlenderSandbox {
       throw new Error(parsed.error || `Blender MCP '${command}' failed`);
     }
     return parsed.result as T;
+  }
+
+  async runOpenCode(params: OpenCodeRunParams): Promise<OpenCodeRunResult> {
+    // Resolve or stage local MCP stdio bridge & AGENTS.md
+    let mcpStdioPath = PREBAKED_MCP_STDIO;
+    if (!(await this.desktop.files.exists(PREBAKED_MCP_STDIO))) {
+      const localVmDir = path.join(process.cwd(), 'vm');
+      const stdioCode = fs.readFileSync(
+        path.join(localVmDir, 'blender_mcp_stdio.py'),
+        'utf-8'
+      );
+      await this.desktop.files.makeDir(REMOTE_DIR);
+      await this.desktop.files.write([
+        { path: REMOTE_MCP_STDIO, data: stdioCode },
+      ]);
+      mcpStdioPath = REMOTE_MCP_STDIO;
+    }
+
+    let agentsMdContent = '';
+    if (await this.desktop.files.exists(PREBAKED_AGENTS_MD)) {
+      agentsMdContent = await this.desktop.files.read(PREBAKED_AGENTS_MD);
+    } else {
+      const localAgentsPath = path.join(
+        process.cwd(),
+        'vm',
+        'opencode-workspace',
+        'AGENTS.md'
+      );
+      if (fs.existsSync(localAgentsPath)) {
+        agentsMdContent = fs.readFileSync(localAgentsPath, 'utf-8');
+        await this.desktop.files.makeDir(REMOTE_DIR);
+        await this.desktop.files.write([
+          { path: REMOTE_AGENTS_MD, data: agentsMdContent },
+        ]);
+      }
+    }
+
+    // Ensure opencode CLI is installed (instant when pre-baked in E2B template)
+    const hasOpenCode = await this.checkCommand(
+      'command -v opencode || test -x "$HOME/.opencode/bin/opencode"'
+    );
+    if (!hasOpenCode) {
+      await this.desktop.commands.run(
+        'curl -fsSL https://opencode.ai/install | bash',
+        { timeoutMs: 0, requestTimeoutMs: 180_000 }
+      );
+    }
+
+    const runDir = `/tmp/opencode-run-${crypto.randomBytes(6).toString('hex')}`;
+    const configPath = `${runDir}/opencode.json`;
+    const promptPath = `${runDir}/prompt.txt`;
+
+    const opencodeConfig = {
+      $schema: 'https://opencode.ai/config.json',
+      model: `blender-proxy/${params.model}`,
+      provider: {
+        'blender-proxy': {
+          npm: '@ai-sdk/openai-compatible',
+          name: 'Blender VM Secure Proxy',
+          options: {
+            baseURL: params.proxyBaseUrl,
+            apiKey: '{env:OPENCODE_PROXY_TOKEN}',
+          },
+          models: {
+            [params.model]: { name: params.model },
+          },
+        },
+      },
+      mcp: {
+        blender: {
+          type: 'local',
+          enabled: true,
+          command: ['python3', mcpStdioPath],
+        },
+      },
+      permission: {
+        bash: {
+          'sudo *': 'deny',
+          'rm -rf /*': 'deny',
+        },
+      },
+    };
+
+    try {
+      await this.desktop.files.makeDir(runDir);
+      const filesToWrite = [
+        { path: configPath, data: JSON.stringify(opencodeConfig, null, 2) },
+        { path: promptPath, data: params.prompt },
+      ];
+      if (agentsMdContent) {
+        filesToWrite.push({ path: `${runDir}/AGENTS.md`, data: agentsMdContent });
+      }
+      await this.desktop.files.write(filesToWrite);
+      await this.desktop.commands.run(
+        `chmod 700 ${runDir} && chmod 600 ${configPath} ${promptPath}`
+      );
+
+      let stdout = '';
+      let stderr = '';
+      let exitCode = 0;
+
+      try {
+        const res = await this.desktop.commands.run(
+          `cd ${runDir} && PATH="$HOME/.opencode/bin:$PATH" opencode run --model "blender-proxy/${params.model}" "$(cat ${promptPath})"`,
+          {
+            envs: {
+              OPENCODE_PROXY_TOKEN: params.proxyToken,
+              BLENDER_MCP_HOST: '127.0.0.1',
+              BLENDER_MCP_PORT: '9876',
+            },
+            timeoutMs: 0,
+            requestTimeoutMs: 0,
+          }
+        );
+        stdout = res.stdout;
+        stderr = res.stderr;
+        exitCode = res.exitCode;
+      } catch (err) {
+        if (err instanceof CommandExitError) {
+          stdout = err.stdout;
+          stderr = err.stderr;
+          exitCode = err.exitCode;
+        } else {
+          throw err;
+        }
+      }
+
+      return {
+        exitCode,
+        output: stdout.replaceAll(params.proxyToken, '[REDACTED]').trim(),
+        stderr: stderr.replaceAll(params.proxyToken, '[REDACTED]').trim(),
+      };
+    } finally {
+      try {
+        await this.desktop.commands.run(`rm -rf ${runDir}`);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
   }
 
   async readExportedFile(format: 'glb' | 'blend'): Promise<Uint8Array> {

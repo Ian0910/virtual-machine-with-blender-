@@ -1,7 +1,11 @@
+import http from 'node:http';
+import https from 'node:https';
 import {
   BlenderSandbox,
   KeyboardActionParams,
   MouseActionParams,
+  OpenCodeRunParams,
+  OpenCodeRunResult,
 } from './types';
 
 function getWorkerHeaders(): Record<string, string> {
@@ -119,6 +123,70 @@ export class DockerBlenderSandbox implements BlenderSandbox {
       throw new Error(data.error || `Blender MCP '${command}' failed`);
     }
     return data.result as T;
+  }
+
+  async runOpenCode(params: OpenCodeRunParams): Promise<OpenCodeRunResult> {
+    const payload = JSON.stringify({
+      prompt: params.prompt,
+      model: params.model,
+      proxyBaseUrl: params.proxyBaseUrl,
+      proxyToken: params.proxyToken,
+      ...(params.timeoutMs ? { timeoutMs: params.timeoutMs } : {}),
+    });
+
+    const targetUrl = new URL(`${this.baseUrl}/opencode`);
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    const headers: Record<string, string> = {
+      ...getWorkerHeaders(),
+      'Content-Length': String(Buffer.byteLength(payload)),
+    };
+
+    const { statusCode, rawBody } = await new Promise<{
+      statusCode: number;
+      rawBody: string;
+    }>((resolve, reject) => {
+      const req = transport.request(
+        targetUrl,
+        {
+          method: 'POST',
+          headers,
+          timeout: 0,
+        },
+        (res) => {
+          res.setTimeout(0);
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => {
+            resolve({
+              statusCode: res.statusCode ?? 500,
+              rawBody: Buffer.concat(chunks).toString('utf-8'),
+            });
+          });
+        }
+      );
+      req.setTimeout(0);
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+
+    const data = JSON.parse(rawBody || '{}') as {
+      status?: string;
+      exitCode?: number;
+      output?: string;
+      stderr?: string;
+      error?: string;
+    };
+    if (statusCode < 200 || statusCode >= 300) {
+      throw new Error(
+        data.error || `Docker OpenCode endpoint failed (${statusCode})`
+      );
+    }
+    return {
+      exitCode: data.exitCode ?? (data.status === 'ok' ? 0 : 1),
+      output: data.output ?? '',
+      stderr: data.stderr ?? '',
+    };
   }
 
   async readExportedFile(format: 'glb' | 'blend'): Promise<Uint8Array> {

@@ -39,6 +39,20 @@ export interface BlenderExportResult {
   exported_objects: string[];
 }
 
+export interface OpenCodeRunParams {
+  prompt: string;
+  model: string;
+  proxyBaseUrl: string;
+  proxyToken: string;
+  timeoutMs?: number;
+}
+
+export interface OpenCodeRunResult {
+  exitCode: number;
+  output: string;
+  stderr: string;
+}
+
 export interface BlenderSandbox {
   readonly id: string;
   readonly provider: VMProviderType;
@@ -51,6 +65,7 @@ export interface BlenderSandbox {
     command: string,
     params?: Record<string, unknown>
   ): Promise<T>;
+  runOpenCode(params: OpenCodeRunParams): Promise<OpenCodeRunResult>;
   readExportedFile(format: 'glb' | 'blend'): Promise<Uint8Array>;
   kill(): Promise<void>;
 }

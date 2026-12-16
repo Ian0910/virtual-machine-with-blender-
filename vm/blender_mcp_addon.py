@@ -219,6 +219,28 @@ def _cmd_execute_code(params: Dict[str, Any]) -> Dict[str, Any]:
                 "math": math,
             }
         )
+        # Expose zero-dependency procedural PBR & Studio HDRI helpers directly
+        try:
+            for candidate_dir in (
+                os.path.dirname(os.path.abspath(__file__)),
+                "/opt/blender-builder",
+                "/tmp/blender-builder",
+            ):
+                if candidate_dir and candidate_dir not in sys.path:
+                    sys.path.insert(0, candidate_dir)
+            import pbr_textures  # type: ignore
+
+            EXEC_NAMESPACE.update(
+                {
+                    "pbr_textures": pbr_textures,
+                    "make_textured_pbr": pbr_textures.make_textured_pbr,
+                    "make_clear_glass": pbr_textures.make_clear_glass,
+                    "apply_studio_hdri": pbr_textures.apply_studio_hdri,
+                    "ensure_uvs": pbr_textures.ensure_uvs,
+                }
+            )
+        except Exception:
+            pass
 
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -336,8 +358,8 @@ def _cmd_get_viewport_screenshot(params: Dict[str, Any]) -> Dict[str, Any]:
     used_engine = prev_engine
 
     try:
-        render_w = min(width, 640) if render_mode in {"eevee", "cycles"} else width
-        render_h = min(height, 480) if render_mode in {"eevee", "cycles"} else height
+        render_w = min(max(width, 960), 1280) if render_mode in {"eevee", "cycles"} else width
+        render_h = min(max(height, 720), 720) if render_mode in {"eevee", "cycles"} else height
         scene.render.resolution_x = render_w
         scene.render.resolution_y = render_h
         scene.render.resolution_percentage = 100
@@ -349,11 +371,36 @@ def _cmd_get_viewport_screenshot(params: Dict[str, Any]) -> Dict[str, Any]:
             for item in scene.render.bl_rna.properties["engine"].enum_items
         }
 
-        if scene.world is None:
+        if render_mode in {"eevee", "cycles"}:
+            # Automatically attach a 360-degree Studio Softbox HDRI when no
+            # environment texture is configured so metals & glass reflect cleanly.
+            has_env_tex = (
+                scene.world is not None
+                and scene.world.use_nodes
+                and scene.world.node_tree is not None
+                and any(n.type == "TEX_ENVIRONMENT" for n in scene.world.node_tree.nodes)
+            )
+            if not has_env_tex:
+                try:
+                    for candidate_dir in (
+                        os.path.dirname(os.path.abspath(__file__)),
+                        "/opt/blender-builder",
+                        "/tmp/blender-builder",
+                    ):
+                        if candidate_dir and candidate_dir not in sys.path:
+                            sys.path.insert(0, candidate_dir)
+                    import pbr_textures  # type: ignore
+
+                    pbr_textures.apply_studio_hdri(scene, strength=1.15)
+                except Exception:
+                    if scene.world is None:
+                        scene.world = bpy.data.worlds.new("StudioWorld")
+                        scene.world.color = (0.08, 0.10, 0.14)
+        elif scene.world is None:
             scene.world = bpy.data.worlds.new("StudioWorld")
             scene.world.color = (0.08, 0.10, 0.14)
 
-        def _render_with_cycles(samples: int = 8) -> None:
+        def _render_with_cycles(samples: int = 20) -> None:
             nonlocal used_engine
             scene.render.engine = "CYCLES"
             used_engine = "CYCLES"
@@ -361,19 +408,26 @@ def _cmd_get_viewport_screenshot(params: Dict[str, Any]) -> Dict[str, Any]:
                 scene.cycles.device = "CPU"
                 scene.cycles.samples = samples
                 if hasattr(scene.cycles, "max_bounces"):
-                    scene.cycles.max_bounces = 4
+                    scene.cycles.max_bounces = 6
                 if hasattr(scene.cycles, "diffuse_bounces"):
-                    scene.cycles.diffuse_bounces = 2
+                    scene.cycles.diffuse_bounces = 3
                 if hasattr(scene.cycles, "glossy_bounces"):
-                    scene.cycles.glossy_bounces = 2
+                    scene.cycles.glossy_bounces = 4
+                if hasattr(scene.cycles, "transmission_bounces"):
+                    scene.cycles.transmission_bounces = 6
                 if hasattr(scene.cycles, "use_adaptive_sampling"):
                     scene.cycles.use_adaptive_sampling = True
                 if hasattr(scene.cycles, "use_denoising"):
-                    scene.cycles.use_denoising = False
+                    try:
+                        scene.cycles.use_denoising = True
+                        if hasattr(scene.cycles, "denoiser"):
+                            scene.cycles.denoiser = "OPENIMAGEDENOISE"
+                    except Exception:
+                        scene.cycles.use_denoising = False
             bpy.ops.render.render(write_still=True)
 
         if render_mode == "cycles" and "CYCLES" in available_engines:
-            _render_with_cycles(samples=10)
+            _render_with_cycles(samples=24)
         elif render_mode == "eevee":
             eevee_id = (
                 "BLENDER_EEVEE_NEXT"
@@ -387,21 +441,26 @@ def _cmd_get_viewport_screenshot(params: Dict[str, Any]) -> Dict[str, Any]:
                 used_engine = eevee_id
                 if hasattr(scene, "eevee"):
                     if hasattr(scene.eevee, "taa_render_samples"):
-                        scene.eevee.taa_render_samples = 8
+                        scene.eevee.taa_render_samples = 24
                     if hasattr(scene.eevee, "use_bloom"):
                         scene.eevee.use_bloom = True
                     if hasattr(scene.eevee, "use_gtao"):
                         scene.eevee.use_gtao = True
+                    if hasattr(scene.eevee, "use_raytracing"):
+                        try:
+                            scene.eevee.use_raytracing = True
+                        except Exception:
+                            pass
                 try:
                     bpy.ops.render.render(write_still=True)
                 except Exception:
-                    # Software OpenGL fallback to fast CPU Cycles so lit shadows always render
+                    # Software OpenGL fallback to denoised CPU Cycles so lit shadows always render
                     if "CYCLES" in available_engines:
-                        _render_with_cycles(samples=8)
+                        _render_with_cycles(samples=20)
                     else:
                         raise
             elif "CYCLES" in available_engines:
-                _render_with_cycles(samples=8)
+                _render_with_cycles(samples=20)
             else:
                 bpy.ops.render.render(write_still=True)
         else:

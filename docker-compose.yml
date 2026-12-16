@@ -9,4 +9,6 @@ services:
     environment:
       - DOCKER_VM_WORKER_SECRET=${DOCKER_VM_WORKER_SECRET:-}
       - NOVNC_PUBLIC_URL=http://localhost:6080/vnc.html?autoconnect=true&resize=scale
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     shm_size: "1gb"

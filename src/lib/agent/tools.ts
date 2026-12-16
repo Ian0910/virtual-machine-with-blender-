@@ -12,6 +12,12 @@ import {
   getImageModelCandidates,
   isLanguageImageModelId,
 } from './gateway';
+import {
+  getConfiguredOpenCodeModelId,
+  mintVmProxyToken,
+  resolveVmProxyBaseUrl,
+  revokeVmProxyToken,
+} from './vm-proxy-tokens';
 
 export const agentToolDefinitions = {
   blender_get_scene_info: tool({
@@ -129,6 +135,23 @@ export const agentToolDefinitions = {
         .boolean()
         .default(true)
         .describe('Pass the user uploaded reference image(s) as visual conditioning into the image model'),
+    }),
+  }),
+
+  delegate_to_opencode: tool({
+    description:
+      'Delegate a focused 3D Blender modeling or scripting task to the autonomous OpenCode AI co-builder running inside the VM. OpenCode connects locally to Blender MCP on 127.0.0.1:9876, builds geometry directly into the live scene inside target_collection, verifies bounding boxes, and returns a concise report so you can visually inspect with blender_viewport_screenshot.',
+    inputSchema: z.object({
+      target_collection: z
+        .string()
+        .describe(
+          'Exact Blender collection name OpenCode owns for this task, e.g. "Part_LandingGear" or "Part_RooftopDetails"'
+        ),
+      task: z
+        .string()
+        .describe(
+          'Detailed modeling specification including world-space anchor coordinates (X, Y, Z), bounding dimensions in meters, geometry details, and glTF-safe Principled BSDF materials'
+        ),
     }),
   }),
 };
@@ -485,6 +508,82 @@ export async function executeAgentTool(
             mediaType: generated.mediaType,
           },
         };
+      }
+
+      case 'delegate_to_opencode': {
+        const targetCollection = String(
+          args.target_collection ?? 'Part_OpenCode'
+        ).trim();
+        const task = String(args.task ?? '').trim();
+        if (!task) {
+          return {
+            modelTextResult: 'delegate_to_opencode requires a non-empty task.',
+            uiSummary: 'Missing OpenCode task',
+            isError: true,
+          };
+        }
+
+        const proxyBaseUrl = resolveVmProxyBaseUrl(ctx.sandbox.provider);
+        if (!proxyBaseUrl) {
+          const msg =
+            'Cannot run in-VM OpenCode securely: no reachable VM LLM proxy URL is configured. Set VM_LLM_PROXY_PUBLIC_URL (or deploy on Vercel / use VM_PROVIDER=docker). Raw AI_GATEWAY_API_KEY is never sent into the VM.';
+          return {
+            modelTextResult: msg,
+            uiSummary: 'OpenCode proxy URL not configured',
+            isError: true,
+          };
+        }
+
+        const model = getConfiguredOpenCodeModelId();
+        const tokenRecord = mintVmProxyToken({
+          sandboxId: ctx.sandbox.id,
+          allowedModels: [model],
+          ttlMs: 60 * 60 * 1000,
+          maxRequests: 200,
+        });
+
+        ctx.emit({
+          type: 'status',
+          message: `Delegating "${targetCollection}" to in-VM OpenCode co-builder (${model})...`,
+        });
+
+        const fullPrompt = [
+          `Target Collection: ${targetCollection}`,
+          'Mode: live_scene (build directly into the live Blender GUI via local `blender` MCP tools).',
+          'Do NOT delete or modify objects outside your target collection.',
+          '',
+          'Task:',
+          task,
+          '',
+          'After building, call `blender_get_scene_info` to verify your new objects and world-space bounding boxes, then return a concise summary.',
+        ].join('\n');
+
+        try {
+          const result = await ctx.sandbox.runOpenCode({
+            prompt: fullPrompt,
+            model,
+            proxyBaseUrl,
+            proxyToken: tokenRecord.token,
+          });
+
+          if (result.exitCode !== 0) {
+            const errDetail = (result.stderr || result.output || 'Unknown error').slice(0, 1500);
+            return {
+              modelTextResult: `OpenCode exited with code ${result.exitCode} while building "${targetCollection}":\n${errDetail}`,
+              uiSummary: `OpenCode failed on ${targetCollection} (exit ${result.exitCode})`,
+              isError: true,
+            };
+          }
+
+          ctx.hasModifiedScene = true;
+          const trimmedOutput = (result.output || 'Completed without text output.').slice(0, 4000);
+          return {
+            modelTextResult: `OpenCode finished building "${targetCollection}" in the live Blender scene:\n\n${trimmedOutput}\n\nNext: call blender_viewport_screenshot to visually verify the result.`,
+            uiSummary: `OpenCode built "${targetCollection}"`,
+          };
+        } finally {
+          revokeVmProxyToken(tokenRecord.token);
+        }
       }
 
       default:

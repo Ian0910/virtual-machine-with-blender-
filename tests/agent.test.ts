@@ -67,6 +67,11 @@ function createMockSandbox(): BlenderSandbox {
       }
       return {} as unknown;
     }) as BlenderSandbox['callBlenderMcp'],
+    runOpenCode: vi.fn(async () => ({
+      exitCode: 0,
+      output: 'Built Part_Test in Blender scene.',
+      stderr: '',
+    })),
     readExportedFile: vi.fn(async () => new Uint8Array([1, 2, 3, 4])),
     kill: vi.fn(async () => {}),
   };

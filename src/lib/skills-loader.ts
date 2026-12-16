@@ -7,6 +7,7 @@ const BASE_SKILL_FOLDERS = [
   'blender-spatial-assembly',
   'blender-procedural-materials',
   'blender-hybrid-computer-use',
+  'blender-opencode-collaboration',
 ] as const;
 
 const cachedSkills = new Map<BuilderMode, string>();
