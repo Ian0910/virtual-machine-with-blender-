@@ -197,7 +197,7 @@ export const agentToolDefinitions = {
   // =========================================================================
   ai_generate_image: tool({
     description:
-      'Generate a brand-new image, texture, background, or AI-edited/restyled version of an existing /workspace image using Vercel AI Gateway (google/gemini-3.1-flash-image with automatic ZDR fallbacks). Automatically saves the result directly to /workspace/work/ AND attaches it for visual inspection.',
+      'OPTIONAL fallback image generator via Vercel AI Gateway. Prefer searching and fetching real images from the internet first (vm_web_search + vm_web_fetch) or creating visuals in code/Blender/SVG; only call ai_generate_image when you genuinely think AI generation is needed. Saves output directly into /workspace/work/.',
     inputSchema: z.object({
       prompt: z.string().describe('Detailed visual generation or editing prompt'),
       output_path: z

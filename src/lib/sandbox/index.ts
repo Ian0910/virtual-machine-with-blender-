@@ -15,7 +15,7 @@ export function getEnvConfigStatus() {
   const hasE2bKey = Boolean(process.env.E2B_API_KEY?.trim());
   const hasCustomTemplate = Boolean(process.env.E2B_TEMPLATE_ID?.trim());
   const modelId =
-    process.env.AI_MODEL?.trim() || 'deepseek/deepseek-v4.1-flash-1214';
+    process.env.AI_MODEL?.trim() || 'openai/gpt-6.2-sol';
   const plannerQaModelId =
     process.env.PLANNER_QA_MODEL?.trim() || modelId;
   const dockerWorkerUrl =

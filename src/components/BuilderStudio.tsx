@@ -536,7 +536,7 @@ export function BuilderStudio() {
       setPendingAttachments([]);
     }
     setIsBuilding(true);
-    setStatusBanner('Connecting to deepseek/deepseek-v4.1-flash-1214 & Creative VM...');
+    setStatusBanner('Connecting to openai/gpt-6.2-sol & Creative VM...');
 
     const history: ConversationHistoryTurn[] = chatItems
       .filter((item) => !item.error && item.text.trim().length > 0)
@@ -917,7 +917,7 @@ export function BuilderStudio() {
             <p className="text-[11px] text-slate-400">
               Vercel AI Gateway •{' '}
               <code className="text-slate-300">
-                {envStatus?.modelId || 'deepseek/deepseek-v4.1-flash-1214'}
+                {envStatus?.modelId || 'openai/gpt-6.2-sol'}
               </code>
             </p>
           </div>
@@ -1104,7 +1104,7 @@ export function BuilderStudio() {
                     Upload photos, videos, audio, or 3D files—or prompt from
                     scratch.{' '}
                     <code className="text-slate-300">
-                      deepseek/deepseek-v4.1-flash-1214
+                      openai/gpt-6.2-sol
                     </code>{' '}
                     uses Blender, FFmpeg, GIMP, Inkscape, ImageMagick, Python,
                     AI Image Gen, and MCP tools inside an isolated Linux VM,
@@ -1154,7 +1154,7 @@ export function BuilderStudio() {
                     <span>
                       {msg.role === 'user'
                         ? 'You'
-                        : 'Creative Studio Agent (DeepSeek V4.1 Flash)'}
+                        : 'Creative Studio Agent (GPT-6.2 Sol)'}
                     </span>
                     {msg.isStreaming && (
                       <span className="flex items-center gap-1 text-orange-400">

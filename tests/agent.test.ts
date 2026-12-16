@@ -197,9 +197,9 @@ describe('Dynamic Skills Catalog & System Prompt', () => {
     expect(normalizeStudioMode('plan')).toBe('plan');
   });
 
-  it('defaults planner/QA model to deepseek/deepseek-v4.1-flash-1214 and preserves image model fallbacks', () => {
-    expect(DEFAULT_MODEL_ID).toBe('deepseek/deepseek-v4.1-flash-1214');
-    expect(getConfiguredPlannerQaModelId()).toBe('deepseek/deepseek-v4.1-flash-1214');
+  it('defaults planner/QA model to openai/gpt-6.2-sol and preserves image model fallbacks', () => {
+    expect(DEFAULT_MODEL_ID).toBe('openai/gpt-6.2-sol');
+    expect(getConfiguredPlannerQaModelId()).toBe('openai/gpt-6.2-sol');
     expect(getConfiguredImageModelId()).toBe('google/gemini-3.1-flash-image');
     expect(getImageModelCandidates()).toEqual([
       'google/gemini-3.1-flash-image',

@@ -192,6 +192,7 @@ interface ToolLoopResult {
 
 async function runToolLoop(opts: {
   model: LanguageModel;
+  modelId?: string;
   systemPrompt: string;
   messages: ModelMessage[];
   tools: ToolSet;
@@ -203,6 +204,7 @@ async function runToolLoop(opts: {
 }): Promise<ToolLoopResult> {
   const {
     model,
+    modelId = '',
     systemPrompt,
     messages,
     tools,
@@ -212,6 +214,7 @@ async function runToolLoop(opts: {
     suppressTextStream = false,
     abortSignal,
   } = opts;
+  const isReasoningModel = /^(openai\/)?(gpt-6|gpt-5|o1|o3|o4)/i.test(modelId);
   let lastText = '';
   let localSteps = 0;
 
@@ -238,7 +241,7 @@ async function runToolLoop(opts: {
         system: systemPrompt,
         messages: prunedMessages,
         tools,
-        temperature: 0.2,
+        ...(isReasoningModel ? {} : { temperature: 0.2 }),
         abortSignal,
       });
 
@@ -267,7 +270,7 @@ async function runToolLoop(opts: {
         system: systemPrompt,
         messages: prunedMessages,
         tools,
-        temperature: 0.2,
+        ...(isReasoningModel ? {} : { temperature: 0.2 }),
         abortSignal,
       });
       stepText = fallback.text;
@@ -525,6 +528,7 @@ export async function runCreativeAgent({
 
           const res = await runToolLoop({
             model: agentModel,
+            modelId: agentModelId,
             systemPrompt: subSys,
             messages: [{ role: 'user', content: subUserContent }],
             tools: subAgentTools,
@@ -584,6 +588,7 @@ export async function runCreativeAgent({
 
       const planRes = await runToolLoop({
         model: agentModel,
+        modelId: agentModelId,
         systemPrompt,
         messages,
         tools: readOnlyPlanToolDefinitions,
@@ -620,6 +625,7 @@ export async function runCreativeAgent({
       const buildBudget = Math.max(maxSteps - 6, 16);
       const buildRes = await runToolLoop({
         model: agentModel,
+        modelId: agentModelId,
         systemPrompt,
         messages,
         tools: fullTools,
@@ -664,6 +670,7 @@ export async function runCreativeAgent({
         try {
           const qaRes = await runToolLoop({
             model: qaModel,
+            modelId: qaModelId,
             systemPrompt,
             messages: qaMessages,
             tools: fullTools,
@@ -694,6 +701,7 @@ export async function runCreativeAgent({
 
       const fastRes = await runToolLoop({
         model: agentModel,
+        modelId: agentModelId,
         systemPrompt,
         messages,
         tools: fullTools,

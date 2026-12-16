@@ -1,6 +1,6 @@
 import { createGateway } from '@ai-sdk/gateway';
 
-export const DEFAULT_MODEL_ID = 'deepseek/deepseek-v4.1-flash-1214';
+export const DEFAULT_MODEL_ID = 'openai/gpt-6.2-sol';
 export const DEFAULT_PLANNER_QA_MODEL_ID = DEFAULT_MODEL_ID;
 export const DEFAULT_IMAGE_MODEL_ID = 'google/gemini-3.1-flash-image';
 
