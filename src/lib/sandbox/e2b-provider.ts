@@ -193,11 +193,16 @@ export class E2bBlenderSandbox implements CreativeSandbox {
       path.join(localVmDir, 'media_inspector.py'),
       'utf-8'
     );
+    const extractorCode = fs.readFileSync(
+      path.join(localVmDir, 'image_extractor.py'),
+      'utf-8'
+    );
 
     await this.desktop.files.write([
       { path: REMOTE_ADDON, data: addonCode },
       { path: REMOTE_CLI, data: cliCode },
       { path: REMOTE_INSPECTOR, data: inspectorCode },
+      { path: `${REMOTE_DIR}/image_extractor.py`, data: extractorCode },
     ]);
 
     this.cliPath = REMOTE_CLI;

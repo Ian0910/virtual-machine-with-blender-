@@ -186,6 +186,7 @@ export function buildSystemPrompt(
     '1. **Workspace Paths**: Original user uploads live in `/workspace/uploads/` (never overwrite). Put scripts & intermediates in `/workspace/work/`. Publish every finished deliverable via `vm_export_artifact` (images, videos, audio, SVGs) and/or `blender_export_files` (`.glb` + `.blend`).',
     '2. **Mandatory Visual Verification**: Never ship blind. Always inspect produced images/videos/audio with `vm_inspect_media` (which renders previews & 2×3 video keyframe contact sheets) or 3D scenes with `blender_viewport_screenshot` before exporting.',
     '3. **Iterative Refinement**: On follow-up turns, inspect `<workspace_state>` and refine existing scripts/assets/scenes non-destructively so the user gets clean `v1 -> v2 -> v3` iterations.',
+    '4. **Transform, Extract, or Rebuild — Never Just Show Raw Images**: When working with uploaded or web-fetched images in videos or designs, do NOT lazily display the raw untouched image. Use `vm_extract_image_layers` (foreground cutout + inpainted background + palette) for true 2.5D parallax & text-behind-subject depth, take the image as visual inspiration to build/animate 3D objects in Blender (`blender_execute_code` + `blender_render_animation`), or synthesize vector/AI-composited motion layers.',
     '',
     refinementSkill,
     legacyBlenderExtra,

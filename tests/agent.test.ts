@@ -211,6 +211,7 @@ describe('Dynamic Skills Catalog & System Prompt', () => {
     expect(isLanguageImageModelId('microsoft/mai-image-2.7')).toBe(false);
     expect(agentToolDefinitions.vm_bash).toBeDefined();
     expect(agentToolDefinitions.vm_inspect_media).toBeDefined();
+    expect(agentToolDefinitions.vm_extract_image_layers).toBeDefined();
     expect(agentToolDefinitions.vm_export_artifact).toBeDefined();
     expect(agentToolDefinitions.ai_generate_image).toBeDefined();
     expect(agentToolDefinitions.blender_render_animation).toBeDefined();

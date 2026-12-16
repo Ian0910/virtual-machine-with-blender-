@@ -157,6 +157,20 @@ export const agentToolDefinitions = {
     }),
   }),
 
+  vm_extract_image_layers: tool({
+    description:
+      'Extract usable creative layers from an image in /workspace instead of showing the raw image flat: outputs (1) foreground.png transparent RGBA subject cutout (rembg), (2) background.png seamlessly inpainted background (OpenCV) for true 2.5D parallax depth motion, (3) top 5 dominant hex palette colors, and (4) normalized subject bounding box.',
+    inputSchema: z.object({
+      input_path: z
+        .string()
+        .describe('Source image path inside /workspace (e.g. "/workspace/uploads/photo.png" or "/workspace/work/ref.png")'),
+      output_dir: z
+        .string()
+        .default('/workspace/work/extracted_layers')
+        .describe('Destination folder inside /workspace/work/ for foreground.png and background.png'),
+    }),
+  }),
+
   vm_export_artifact: tool({
     description:
       'Publish a finished image, SVG, video (.mp4/.webm), audio, or 3D file to /workspace/exports/ as a versioned deliverable (v1, v2, v3...) so it appears immediately in the user Output Preview Stage with download & Before/After comparison.',
@@ -789,6 +803,42 @@ export async function executeAgentTool(
                 mediaType: 'image/png',
               }
             : undefined,
+        };
+      }
+
+      case 'vm_extract_image_layers': {
+        const inputPath = normalizeWorkspacePath(String(args.input_path ?? ''));
+        const outputDir = normalizeWorkspacePath(
+          String(args.output_dir || `/workspace/work/layers_${Date.now()}`)
+        );
+        const esc = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+        const cmd = `SCRIPT=/opt/blender-builder/image_extractor.py; [ -f /tmp/blender-builder/image_extractor.py ] && SCRIPT=/tmp/blender-builder/image_extractor.py; python3 "$SCRIPT" ${esc(inputPath)} ${esc(outputDir)}`;
+        const execRes = await ctx.sandbox.execCommand(cmd, {
+          cwd: '/workspace',
+          timeoutMs: 120_000,
+        });
+        if (execRes.exitCode !== 0) {
+          throw new Error(
+            execRes.stderr.trim() || execRes.stdout.trim() || 'Layer extraction failed'
+          );
+        }
+        const lastLine = execRes.stdout.trim().split('\n').pop() || '';
+        const parsed = JSON.parse(lastLine) as {
+          status: 'ok' | 'error';
+          result?: Record<string, unknown>;
+          error?: string;
+        };
+        if (parsed.status !== 'ok' || !parsed.result) {
+          throw new Error(parsed.error || 'image_extractor.py returned error');
+        }
+        ctx.hasModifiedWorkspace = true;
+        await emitWorkspaceRefresh(ctx);
+        const palette = Array.isArray(parsed.result.palette)
+          ? (parsed.result.palette as string[]).join(', ')
+          : '';
+        return {
+          modelTextResult: JSON.stringify(parsed.result, null, 2),
+          uiSummary: `Extracted foreground/background layers & palette (${palette})`,
         };
       }
 

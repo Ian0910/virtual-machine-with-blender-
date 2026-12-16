@@ -73,8 +73,9 @@ RUN mkdir -p /tmp/exports /workspace/uploads /workspace/work /workspace/exports 
 COPY blender_mcp_addon.py /opt/blender-builder/blender_mcp_addon.py
 COPY mcp_cli.py /opt/blender-builder/mcp_cli.py
 COPY media_inspector.py /opt/blender-builder/media_inspector.py
+COPY image_extractor.py /opt/blender-builder/image_extractor.py
 COPY docker_worker_server.py /opt/blender-builder/docker_worker_server.py
-RUN chmod +x /opt/blender-builder/mcp_cli.py /opt/blender-builder/media_inspector.py /opt/blender-builder/docker_worker_server.py
+RUN chmod +x /opt/blender-builder/mcp_cli.py /opt/blender-builder/media_inspector.py /opt/blender-builder/image_extractor.py /opt/blender-builder/docker_worker_server.py
 
 EXPOSE 6080 8080
 

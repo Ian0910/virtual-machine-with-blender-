@@ -7,6 +7,16 @@ description: Programmatic broadcast-quality video generation in code using Remot
 
 Use this skill whenever the user wants an **attractive, broadcast-grade promotional video, motion-graphics commercial, product launch teaser, kinetic typography reel, or animated explainer** — NEVER settle for flat static slideshows!
 
+## 0. CRITICAL CREATIVE RULE — Never Just Display Raw Static Images
+Do **NOT** just take a user's photo or web image and show the untouched picture on screen with a plain caption! Always **transform, extract, synthesize, or rebuild** visual assets so the video feels genuinely produced:
+1. **2.5D Depth Parallax Extraction (`vm_extract_image_layers`)**:
+   - Call `vm_extract_image_layers(input_path, output_dir)` to split any photo into a transparent RGBA `foreground.png` subject cutout + an OpenCV-inpainted clean `background.png` + dominant hex `palette`.
+   - Animate `background.png` (slow zoom/drift + subtle depth-of-field blur) and `foreground.png` (faster opposite parallax translation + slight scale/float) on separate `<AbsoluteFill>` layers—and place kinetic typography **BETWEEN** the background and foreground for dramatic magazine-style depth!
+2. **Build Real 3D Objects / Scenes in Blender Inspired by the Image**:
+   - Treat reference images as visual inspiration: model a stylized 3D hero object, architectural landmark, or product in Blender (`blender_execute_code` + `blender_render_animation(transparent_bg=True)`), then composite the animated 3D video layer inside Remotion (`<OffthreadVideo>`).
+3. **Vector & Palette Synthesis**:
+   - Use the extracted hex `palette` to drive cohesive neon glows, animated SVG emblems (`strokeDashoffset`), geometric masks, and stylized motion graphics—or restyle/re-compose elements with `ai_generate_image(input_paths=[...])` + Pillow/OpenCV.
+
 ## 1. Core Remotion Rules (CRITICAL)
 1. **Drive 100% of Motion from `useCurrentFrame()`**:
    - NEVER rely on CSS `transition` or `@keyframes` (they follow wall-clock time and break during headless frame-by-frame rendering).

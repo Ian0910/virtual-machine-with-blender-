@@ -65,6 +65,7 @@ RUN mkdir -p /opt/blender-builder /tmp/exports /workspace/uploads /workspace/wor
 COPY blender_mcp_addon.py /opt/blender-builder/blender_mcp_addon.py
 COPY mcp_cli.py /opt/blender-builder/mcp_cli.py
 COPY media_inspector.py /opt/blender-builder/media_inspector.py
-RUN chmod +x /opt/blender-builder/mcp_cli.py /opt/blender-builder/media_inspector.py
+COPY image_extractor.py /opt/blender-builder/image_extractor.py
+RUN chmod +x /opt/blender-builder/mcp_cli.py /opt/blender-builder/media_inspector.py /opt/blender-builder/image_extractor.py
 
 USER user
