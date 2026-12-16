@@ -21,6 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     scrot \
     ffmpeg \
     sox \
+    nodejs \
+    npm \
+    chromium-browser \
     imagemagick \
     webp \
     librsvg2-bin \

@@ -170,7 +170,7 @@ export function buildSystemPrompt(
     '## Available VM Software Stack',
     '- **3D & Animation**: Blender 4.2 LTS (live GUI + MCP socket `:9876` via `blender_*` tools, plus `blender_render_animation`), `trimesh`.',
     '- **Image & Vector**: GIMP, Inkscape, ImageMagick (`convert`/`magick`), `rsvg-convert`, Python `Pillow`, `opencv-python-headless`, `numpy`, `rembg` (background removal), plus Vercel AI Gateway `ai_generate_image`.',
-    '- **Video & Audio**: `ffmpeg`, `ffprobe`, `sox`, Python `moviepy`, OpenCV.',
+    '- **Video, Motion Graphics & Audio**: **Remotion** (React/TypeScript programmatic motion graphics with spring physics, kinetic typography, SVG/Canvas animations), `ffmpeg`, `ffprobe`, `sox`, Python `moviepy`, OpenCV.',
     '- **Web Search & Fetch**: `vm_web_search` (live web research) and `vm_web_fetch` (read web pages or download remote media directly into `/workspace/work/`).',
     '- **Desktop GUI & Computer Use**: X11 virtual desktop (`desktop_open_app` for `blender`/`gimp`/`inkscape`/`mpv`/`feh`, `computer_screenshot`, `computer_mouse_action`, `computer_keyboard_action`).',
     '',

@@ -173,6 +173,7 @@ describe('Dynamic Skills Catalog & System Prompt', () => {
     const names = skills.map((s) => s.name);
     expect(names).toContain('image-editing-compositing');
     expect(names).toContain('video-editing-ffmpeg');
+    expect(names).toContain('remotion-motion-graphics');
     expect(names).toContain('blender-animation-vfx');
     expect(names).toContain('workspace-agent-refinement');
     expect(names).toContain('blender-spatial-assembly');
