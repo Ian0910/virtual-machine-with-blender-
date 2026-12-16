@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'BlenderBuilder AI — Online Lightweight Blender Computer-Use Studio',
+  title: 'Creative VM Studio — AI Image, Video & 3D Agent',
   description:
-    'Build 3D models with AI controlling Blender inside an isolated Linux Virtual Machine via Vercel AI Gateway (deepseek/deepseek-v4.1-flash-1214) and Blender MCP.',
+    'Autonomous AI creative studio (deepseek/deepseek-v4.1-flash-1214) editing images, videos, and 3D Blender scenes inside an isolated Linux Virtual Machine with MCP, dynamic skills, and iterative multi-turn refinement.',
 };
 
 export default function RootLayout({

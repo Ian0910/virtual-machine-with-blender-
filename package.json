@@ -14,6 +14,7 @@
   "dependencies": {
     "@ai-sdk/gateway": "^4.0.167",
     "@e2b/desktop": "^1.1.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "ai": "^7.1.5",
     "e2b": "^1.2.0",
     "lucide-react": "^0.511.0",

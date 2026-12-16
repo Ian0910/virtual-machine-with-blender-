@@ -450,6 +450,11 @@ def _cmd_get_viewport_screenshot(params: Dict[str, Any]) -> Dict[str, Any]:
 
 def _cmd_export_files(params: Dict[str, Any]) -> Dict[str, Any]:
     export_dir = _ensure_export_dir()
+    output_dir = str(params.get("output_dir") or "").strip()
+    basename = str(params.get("basename") or "model").strip() or "model"
+    # Sanitize basename
+    basename = "".join(ch if (ch.isalnum() or ch in {"_", "-"}) else "_" for ch in basename)
+
     glb_path = os.path.join(export_dir, "model.glb")
     blend_path = os.path.join(export_dir, "model.blend")
     include_lights_cameras = bool(params.get("include_lights_cameras", False))
@@ -500,15 +505,199 @@ def _cmd_export_files(params: Dict[str, Any]) -> Dict[str, Any]:
     bpy.ops.export_scene.gltf(**gltf_kwargs)
     _tag_redraw_all()
 
+    workspace_glb_path = None
+    workspace_blend_path = None
+    if output_dir:
+        import shutil as _shutil
+
+        os.makedirs(output_dir, exist_ok=True)
+        workspace_glb_path = os.path.join(output_dir, f"{basename}.glb")
+        workspace_blend_path = os.path.join(output_dir, f"{basename}.blend")
+        if os.path.exists(glb_path):
+            _shutil.copy2(glb_path, workspace_glb_path)
+        if os.path.exists(blend_path):
+            _shutil.copy2(blend_path, workspace_blend_path)
+
     glb_size = os.path.getsize(glb_path) if os.path.exists(glb_path) else 0
     blend_size = os.path.getsize(blend_path) if os.path.exists(blend_path) else 0
 
     return {
-        "glb_path": glb_path,
+        "glb_path": workspace_glb_path or glb_path,
         "glb_size_bytes": glb_size,
-        "blend_path": blend_path,
+        "blend_path": workspace_blend_path or blend_path,
         "blend_size_bytes": blend_size,
         "exported_objects": selected_names,
+    }
+
+
+def _cmd_render_animation(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Render either a 360-degree turntable or the active scene timeline to an
+    H.264 MP4 (or PNG frame sequence if transparent_bg=True) for video compositing.
+    """
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+
+    mode = str(params.get("mode", "turntable")).lower()
+    output_path = str(params.get("output_path", "/workspace/work/blender_render.mp4"))
+    width = int(params.get("width", 960))
+    height = int(params.get("height", 540))
+    fps = max(8, min(int(params.get("fps", 24)), 60))
+    duration_sec = max(1.0, min(float(params.get("duration_sec", 4.0)), 15.0))
+    render_mode = str(params.get("render_mode", "eevee")).lower()
+    transparent_bg = bool(params.get("transparent_bg", False))
+
+    os.makedirs(os.path.dirname(output_path) or "/workspace/work", exist_ok=True)
+
+    scene = bpy.context.scene
+    prev_engine = scene.render.engine
+    prev_x = scene.render.resolution_x
+    prev_y = scene.render.resolution_y
+    prev_pct = scene.render.resolution_percentage
+    prev_fps = scene.render.fps
+    prev_path = scene.render.filepath
+    prev_fmt = scene.render.image_settings.file_format
+    prev_color = scene.render.image_settings.color_mode
+    prev_transparent = scene.render.film_transparent
+    prev_frame = scene.frame_current
+    prev_start = scene.frame_start
+    prev_end = scene.frame_end
+
+    cam_obj, _ = _ensure_preview_camera_and_lights(view_angle="iso", auto_frame=(mode == "turntable"))
+    prev_cam_loc = cam_obj.location.copy()
+    prev_cam_rot = cam_obj.rotation_euler.copy()
+
+    available_engines = {
+        item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items
+    }
+
+    frame_count = max(8, int(round(fps * duration_sec)))
+    if mode == "timeline":
+        f_start = int(params.get("frame_start", scene.frame_start))
+        f_end = int(params.get("frame_end", scene.frame_end))
+        if f_end < f_start:
+            f_end = f_start + frame_count - 1
+    else:
+        f_start = 1
+        f_end = frame_count
+
+    # Compute scene geometry center & radius for turntable orbit
+    geom_objs = [
+        o for o in scene.objects
+        if o.type in {"MESH", "CURVE", "SURFACE", "META", "FONT"} and o.visible_get()
+    ]
+    bmin = [float("inf")] * 3
+    bmax = [float("-inf")] * 3
+    for obj in geom_objs:
+        aabb = _compute_world_aabb(obj)
+        if aabb:
+            for i in range(3):
+                bmin[i] = min(bmin[i], aabb["bbox_min"][i])
+                bmax[i] = max(bmax[i], aabb["bbox_max"][i])
+    if geom_objs and not math.isinf(bmin[0]):
+        center = mathutils.Vector(((bmin[0] + bmax[0]) * 0.5, (bmin[1] + bmax[1]) * 0.5, (bmin[2] + bmax[2]) * 0.5))
+        dx, dy, dz = bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]
+        radius = max(math.sqrt(dx * dx + dy * dy + dz * dz) * 0.5, 0.75)
+    else:
+        center = mathutils.Vector((0.0, 0.0, 0.0))
+        radius = 3.0
+
+    with _tempfile.TemporaryDirectory(prefix="blender_anim_") as frames_dir:
+        try:
+            scene.render.resolution_x = width
+            scene.render.resolution_y = height
+            scene.render.resolution_percentage = 100
+            scene.render.fps = fps
+            scene.render.image_settings.file_format = "PNG"
+            scene.render.image_settings.color_mode = "RGBA" if transparent_bg else "RGB"
+            scene.render.film_transparent = transparent_bg
+
+            if render_mode == "workbench" and "BLENDER_WORKBENCH" in available_engines:
+                scene.render.engine = "BLENDER_WORKBENCH"
+            elif render_mode == "cycles" and "CYCLES" in available_engines:
+                scene.render.engine = "CYCLES"
+                if hasattr(scene, "cycles"):
+                    scene.cycles.device = "CPU"
+                    scene.cycles.samples = 6
+            else:
+                eevee_id = (
+                    "BLENDER_EEVEE_NEXT"
+                    if "BLENDER_EEVEE_NEXT" in available_engines
+                    else "BLENDER_EEVEE"
+                    if "BLENDER_EEVEE" in available_engines
+                    else "BLENDER_WORKBENCH"
+                )
+                scene.render.engine = eevee_id
+                if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+                    scene.eevee.taa_render_samples = 6
+
+            total_frames = f_end - f_start + 1
+            dist = radius * 2.65
+            elev = radius * 0.95
+
+            for idx, frame_num in enumerate(range(f_start, f_end + 1)):
+                scene.frame_set(frame_num)
+                if mode == "turntable":
+                    angle = (2.0 * math.pi * idx) / max(total_frames, 1)
+                    cam_obj.location = mathutils.Vector(
+                        (
+                            center.x + math.cos(angle) * dist,
+                            center.y + math.sin(angle) * dist,
+                            center.z + elev,
+                        )
+                    )
+                    look_vec = center - cam_obj.location
+                    cam_obj.rotation_euler = look_vec.to_track_quat("-Z", "Y").to_euler()
+                scene.render.filepath = os.path.join(frames_dir, f"frame_{idx + 1:04d}.png")
+                bpy.ops.render.render(write_still=True)
+
+            if not _shutil.which("ffmpeg"):
+                raise RuntimeError("ffmpeg is required to encode animation frames into video.")
+
+            frame_pattern = os.path.join(frames_dir, "frame_%04d.png")
+            if transparent_bg and output_path.lower().endswith(".webm"):
+                ff_cmd = [
+                    "ffmpeg", "-y", "-framerate", str(fps), "-i", frame_pattern,
+                    "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "2M",
+                    output_path,
+                ]
+            else:
+                ff_cmd = [
+                    "ffmpeg", "-y", "-framerate", str(fps), "-i", frame_pattern,
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                    output_path,
+                ]
+            proc = _subprocess.run(ff_cmd, capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg animation encoding failed: {proc.stderr[-500:]}")
+        finally:
+            scene.render.engine = prev_engine
+            scene.render.resolution_x = prev_x
+            scene.render.resolution_y = prev_y
+            scene.render.resolution_percentage = prev_pct
+            scene.render.fps = prev_fps
+            scene.render.filepath = prev_path
+            scene.render.image_settings.file_format = prev_fmt
+            scene.render.image_settings.color_mode = prev_color
+            scene.render.film_transparent = prev_transparent
+            scene.frame_start = prev_start
+            scene.frame_end = prev_end
+            scene.frame_set(prev_frame)
+            cam_obj.location = prev_cam_loc
+            cam_obj.rotation_euler = prev_cam_rot
+            _tag_redraw_all()
+
+    size_bytes = os.path.getsize(output_path) if os.path.exists(output_path) else 0
+    return {
+        "output_path": output_path,
+        "size_bytes": size_bytes,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "frames": f_end - f_start + 1,
+        "mode": mode,
+        "transparent_bg": transparent_bg,
     }
 
 
@@ -519,6 +708,7 @@ COMMANDS = {
     "execute_code": _cmd_execute_code,
     "get_viewport_screenshot": _cmd_get_viewport_screenshot,
     "export_files": _cmd_export_files,
+    "render_animation": _cmd_render_animation,
 }
 
 

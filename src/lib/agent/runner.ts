@@ -2,94 +2,48 @@ import {
   LanguageModel,
   ModelMessage,
   ToolResultPart,
+  ToolSet,
   UserContent,
-  generateObject,
   generateText,
   streamText,
 } from 'ai';
-import { z } from 'zod';
 import {
   BlenderExportResult,
-  BlenderSandbox,
-  BlenderViewportScreenshotResult,
+  CreativeSandbox,
+  WorkspaceFileEntry,
 } from '@/lib/sandbox';
-import { BuilderMode, buildSystemPrompt } from '@/lib/skills-loader';
+import { connectConfiguredMcpServers } from '@/lib/mcp/manager';
+import {
+  BuilderMode,
+  StudioAgentMode,
+  buildSystemPrompt,
+  normalizeStudioMode,
+} from '@/lib/skills-loader';
 import {
   AgentStreamEvent,
   ConversationHistoryTurn,
+  ExportedArtifact,
   ReferenceImageInput,
 } from './events';
 import {
   getConfiguredModelId,
   getConfiguredPlannerQaModelId,
-  getConfiguredPlannerQaReasoningEffort,
   getGatewayModel,
   getGatewayPlannerQaModel,
 } from './gateway';
 import {
+  SubAgentTaskSpec,
   ToolExecutionContext,
   agentToolDefinitions,
   executeAgentTool,
+  readOnlyPlanToolDefinitions,
 } from './tools';
 
 const VISUAL_OBSERVATION_MARKER = '[Visual Observation]';
 
-const ComplexBuildPlanSchema = z.object({
-  summary: z
-    .string()
-    .describe('1-2 sentence overview of the 3D scene and overall dimensions in meters'),
-  mainFramework: z.object({
-    name: z.string().describe('Collection name, e.g. "00_Main_Framework"'),
-    spec: z
-      .string()
-      .describe(
-        'Concise geometry, dimensions, and world-space anchor coordinates (X, Y, Z) for sub-parts'
-      ),
-    materials: z
-      .string()
-      .describe('Concise glTF-safe Principled BSDF colors/roughness/metallic'),
-  }),
-  components: z
-    .array(
-      z.object({
-        partName: z
-          .string()
-          .describe('Isolated collection name, e.g. "Part_Photographer"'),
-        anchorPoint: z
-          .string()
-          .describe('Target (X, Y, Z) attachment point & bounding size in meters'),
-        spec: z
-          .string()
-          .describe(
-            'Concise geometry details, modifiers, and Principled BSDF materials for ONLY this component'
-          ),
-        needsTurnaround: z
-          .boolean()
-          .describe(
-            'True only for complex, occluded, vague, or small hero parts that benefit from a generated multi-view turnaround sheet'
-          ),
-        turnaroundPrompt: z
-          .string()
-          .describe(
-            'Short visual description if needsTurnaround is true, or empty string "" if false'
-          ),
-      })
-    )
-    .min(1)
-    .max(6),
-  lightingPlan: z
-    .string()
-    .describe('Concise World background + key/fill/rim/neon lights'),
-  qaChecklist: z
-    .array(z.string())
-    .min(3)
-    .max(5)
-    .describe('3-5 short bullet items to verify'),
-});
-
 /**
  * Keeps full base64 PNG image buffers only for the `keepLatest` most recent
- * visual observation messages so multi-step 3D build loops stay lightweight,
+ * visual observation messages so multi-step creative loops stay lightweight,
  * fast, and inexpensive on Vercel AI Gateway.
  */
 export function pruneVisualHistory(
@@ -124,16 +78,111 @@ export function pruneVisualHistory(
     }
     return {
       role: 'user',
-      content: `${VISUAL_OBSERVATION_MARKER} (Earlier screenshot omitted from context window to save tokens; capture a fresh screenshot if needed.)`,
+      content: `${VISUAL_OBSERVATION_MARKER} (Earlier screenshot omitted from context window to save tokens; capture a fresh screenshot or inspect media if needed.)`,
     };
   });
 }
 
-function getMaxSteps(mode: BuilderMode): number {
+export function resolveFileMentions(
+  prompt: string,
+  files: WorkspaceFileEntry[]
+): WorkspaceFileEntry[] {
+  const matches = prompt.match(/@([a-zA-Z0-9._/-]+)/g);
+  if (!matches || matches.length === 0) return [];
+
+  const resolved: WorkspaceFileEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of matches) {
+    const token = raw.slice(1).toLowerCase();
+    const found =
+      files.find((f) => f.path.toLowerCase() === token) ||
+      files.find((f) => f.path.toLowerCase().endsWith('/' + token)) ||
+      files.find((f) => f.name.toLowerCase() === token);
+    if (found && !seen.has(found.path)) {
+      seen.add(found.path);
+      resolved.push(found);
+    }
+  }
+  return resolved;
+}
+
+export function buildWorkspaceStateSummary(opts: {
+  files: WorkspaceFileEntry[];
+  mentionedFiles: WorkspaceFileEntry[];
+  blenderRunning: boolean;
+  blenderObjectsSummary?: string;
+  uploadedThisTurn?: string[];
+  existingArtifacts?: ExportedArtifact[];
+}): string {
+  const {
+    files,
+    mentionedFiles,
+    blenderRunning,
+    blenderObjectsSummary,
+    uploadedThisTurn = [],
+    existingArtifacts = [],
+  } = opts;
+
+  const lines: string[] = ['<workspace_state>'];
+  if (files.length === 0) {
+    lines.push('Workspace /workspace is currently empty (no uploaded or exported files yet).');
+  } else {
+    const grouped: Record<string, WorkspaceFileEntry[]> = {
+      uploads: [],
+      work: [],
+      exports: [],
+      other: [],
+    };
+    for (const f of files) {
+      (grouped[f.folder] || grouped.other).push(f);
+    }
+    for (const folder of ['uploads', 'work', 'exports', 'other'] as const) {
+      if (grouped[folder].length === 0) continue;
+      lines.push(`- /workspace/${folder}/:`);
+      for (const f of grouped[folder].slice(0, 20)) {
+        lines.push(`  - ${f.path} (${f.kind}, ${f.mimeType}, ${f.sizeBytes} bytes)`);
+      }
+    }
+  }
+
+  if (uploadedThisTurn.length > 0) {
+    lines.push(`Newly uploaded in this turn: ${uploadedThisTurn.join(', ')}`);
+  }
+
+  if (mentionedFiles.length > 0) {
+    lines.push(
+      `Resolved @file mentions: ${mentionedFiles.map((f) => `@${f.name} -> ${f.path}`).join(', ')}`
+    );
+  }
+
+  if (existingArtifacts.length > 0) {
+    const latest = existingArtifacts[existingArtifacts.length - 1];
+    lines.push(
+      `Latest published artifact: v${latest.version} "${latest.label}" at ${latest.path} (${latest.kind}). Preserve prior versions and increment cleanly when refining.`
+    );
+  }
+
+  if (blenderRunning) {
+    lines.push(
+      `Blender 4.2 GUI is RUNNING.${blenderObjectsSummary ? ` Current scene: ${blenderObjectsSummary}` : ''}`
+    );
+  } else {
+    lines.push(
+      'Blender 4.2 is standing by (not launched yet — calling any blender_* tool starts it automatically on demand).'
+    );
+  }
+
+  lines.push('</workspace_state>');
+  return lines.join('\n');
+}
+
+function getMaxSteps(mode: StudioAgentMode): number {
   const parsed = Number(process.env.MAX_AGENT_STEPS);
   const envSteps =
     Number.isFinite(parsed) && parsed >= 3 && parsed <= 60 ? parsed : 30;
-  return mode === 'complex' ? Math.max(envSteps, 30) : envSteps;
+  if (mode === 'plan') return 8;
+  return mode === 'deep' ? Math.max(envSteps, 30) : Math.min(envSteps, 25);
 }
 
 interface ToolLoopResult {
@@ -145,10 +194,10 @@ async function runToolLoop(opts: {
   model: LanguageModel;
   systemPrompt: string;
   messages: ModelMessage[];
+  tools: ToolSet;
   maxSteps: number;
   startStep: number;
   ctx: ToolExecutionContext;
-  providerOptions?: { openai?: { reasoningEffort?: 'low' | 'medium' | 'high' } };
   suppressTextStream?: boolean;
   abortSignal?: AbortSignal;
 }): Promise<ToolLoopResult> {
@@ -156,10 +205,10 @@ async function runToolLoop(opts: {
     model,
     systemPrompt,
     messages,
+    tools,
     maxSteps,
     startStep,
     ctx,
-    providerOptions,
     suppressTextStream = false,
     abortSignal,
   } = opts;
@@ -175,8 +224,6 @@ async function runToolLoop(opts: {
     localSteps = i + 1;
     const prunedMessages = pruneVisualHistory(messages, 4);
 
-    const isReasoningModel = Boolean(providerOptions?.openai?.reasoningEffort);
-
     let stepText = '';
     let toolCalls: Array<{
       toolCallId: string;
@@ -190,9 +237,8 @@ async function runToolLoop(opts: {
         model,
         system: systemPrompt,
         messages: prunedMessages,
-        tools: agentToolDefinitions,
-        ...(isReasoningModel ? {} : { temperature: 0.2 }),
-        ...(providerOptions ? { providerOptions } : {}),
+        tools,
+        temperature: 0.2,
         abortSignal,
       });
 
@@ -216,14 +262,12 @@ async function runToolLoop(opts: {
       if (abortSignal?.aborted) {
         throw streamErr;
       }
-      // Fallback to non-streaming generateText if SSE stream chunk parsing fails
       const fallback = await generateText({
         model,
         system: systemPrompt,
         messages: prunedMessages,
-        tools: agentToolDefinitions,
-        ...(isReasoningModel ? {} : { temperature: 0.2 }),
-        ...(providerOptions ? { providerOptions } : {}),
+        tools,
+        temperature: 0.2,
         abortSignal,
       });
       stepText = fallback.text;
@@ -246,7 +290,6 @@ async function runToolLoop(opts: {
       break;
     }
 
-    // Execute all tool calls requested in this step concurrently
     const outcomes = await Promise.all(
       toolCalls.map(async (call) => {
         const safeArgs =
@@ -269,6 +312,14 @@ async function runToolLoop(opts: {
         const outcome = await executeAgentTool(call.toolName, safeArgs, stepCtx);
         if (stepCtx.hasModifiedScene) ctx.hasModifiedScene = true;
         if (stepCtx.hasExportedFiles) ctx.hasExportedFiles = true;
+        if (stepCtx.hasModifiedWorkspace) ctx.hasModifiedWorkspace = true;
+        if (stepCtx.askedQuestion) ctx.askedQuestion = true;
+        if (stepCtx.nextArtifactVersion !== undefined) {
+          ctx.nextArtifactVersion = Math.max(
+            ctx.nextArtifactVersion ?? 1,
+            stepCtx.nextArtifactVersion
+          );
+        }
 
         ctx.emit({
           type: 'tool_result',
@@ -285,7 +336,7 @@ async function runToolLoop(opts: {
 
     const toolResults: ToolResultPart[] = [];
     const capturedImages: Array<{
-      source: 'viewport' | 'desktop' | 'reference';
+      source: 'viewport' | 'desktop' | 'reference' | 'media';
       label: string;
       base64: string;
       mediaType?: string;
@@ -317,7 +368,7 @@ async function runToolLoop(opts: {
           type: 'text',
           text: `${VISUAL_OBSERVATION_MARKER} Review the ${capturedImages
             .map((img) => img.label)
-            .join(' and ')} image(s) below. Check part contact (no floating gaps), proportions, materials, lighting/shadows, and Blender UI state.`,
+            .join(' and ')} visual observation(s) below. Verify quality, framing, alignment, typography, colors, motion keyframes, and fix any flaws before exporting.`,
         },
         ...capturedImages.map((img) => ({
           type: 'image' as const,
@@ -330,6 +381,10 @@ async function runToolLoop(opts: {
         role: 'user',
         content: visualContent,
       });
+    }
+
+    if (ctx.askedQuestion) {
+      break;
     }
   }
 
@@ -344,437 +399,379 @@ function buildReferenceImageParts(images: ReferenceImageInput[]) {
   }));
 }
 
-export interface RunBlenderAgentOptions {
+export interface RunCreativeAgentOptions {
   prompt: string;
   images?: ReferenceImageInput[];
+  uploadedPaths?: string[];
+  artifactsHistory?: ExportedArtifact[];
   mode?: BuilderMode;
   history?: ConversationHistoryTurn[];
-  sandbox: BlenderSandbox;
+  sandbox: CreativeSandbox;
   emit: (event: AgentStreamEvent) => void;
   abortSignal?: AbortSignal;
 }
 
-export async function runBlenderAgent({
+export async function runCreativeAgent({
   prompt,
   images = [],
-  mode = 'standard',
+  uploadedPaths = [],
+  artifactsHistory = [],
+  mode = 'fast',
   history = [],
   sandbox,
   emit,
   abortSignal,
-}: RunBlenderAgentOptions): Promise<void> {
-  const builderModel = getGatewayModel();
-  const builderModelId = getConfiguredModelId();
-  const systemPrompt = buildSystemPrompt(mode);
-  const maxSteps = getMaxSteps(mode);
+}: RunCreativeAgentOptions): Promise<void> {
+  const studioMode = normalizeStudioMode(mode);
+  const agentModel = getGatewayModel();
+  const agentModelId = getConfiguredModelId();
+  const qaModel = getGatewayPlannerQaModel();
+  const qaModelId = getConfiguredPlannerQaModelId();
+  const maxSteps = getMaxSteps(studioMode);
 
-  const ctx: ToolExecutionContext = {
-    step: 0,
-    sandbox,
-    referenceImages: images,
-    abortSignal,
-    emit,
-    hasModifiedScene: false,
-    hasExportedFiles: false,
-  };
+  // Connect any pluggable external MCP servers configured in mcp.config.json / MCP_SERVERS_JSON
+  const mcpSession = await connectConfiguredMcpServers();
 
-  const recentHistory: ModelMessage[] = history
-    .filter((turn) => turn.content.trim().length > 0)
-    .slice(-8)
-    .map((turn): ModelMessage => ({
-      role: turn.role,
-      content: turn.content,
-    }));
+  try {
+    const workspaceFiles = await sandbox.listWorkspaceFiles().catch(() => []);
+    emit({ type: 'workspace_updated', files: workspaceFiles });
 
-  let totalStepsUsed = 0;
-  let finalText = '';
-
-  if (mode === 'complex') {
-    const plannerQaModel = getGatewayPlannerQaModel();
-    const plannerQaModelId = getConfiguredPlannerQaModelId();
-    const astraEffort = getConfiguredPlannerQaReasoningEffort();
-    const astraProviderOptions = { openai: { reasoningEffort: astraEffort } };
-
-    // =========================================================================
-    // STAGE 1: Compact Structured Plan (openai/gpt-6.3-astra, low effort)
-    // =========================================================================
-    emit({
-      type: 'status',
-      message: `Phase 1/4 — ${plannerQaModelId} is creating a concise component plan...`,
-    });
-
-    const plannerSystem = [
-      'You are a Senior 3D Technical Director for Blender.',
-      'Be CONCISE and surgical. Keep every field short (1-3 sentences max).',
-      'Decompose the user request (and reference image if attached) into:',
-      '- mainFramework: the primary base/ground/chassis resting at Z=0 with exact (X,Y,Z) anchor coordinates.',
-      '- components: 2-6 isolated Part_* sub-components that will each be built by an independent sub-agent receiving ONLY its own spec.',
-      '- Set needsTurnaround=true ONLY on 1-3 complex/vague/small hero components that need a multi-view turnaround sheet.',
-    ].join('\n');
-
-    const plannerUserContent: UserContent =
-      images.length > 0
-        ? [
-            {
-              type: 'text',
-              text: `User Request: ${prompt}\n\nAnalyze the attached reference image(s) and output a concise structured 3D component build plan.`,
-            },
-            ...buildReferenceImageParts(images),
-          ]
-        : `User Request: ${prompt}\n\nOutput a concise structured 3D component build plan.`;
-
-    const { object: plan } = await generateObject({
-      model: plannerQaModel,
-      schema: ComplexBuildPlanSchema,
-      system: plannerSystem,
-      messages: [
-        ...recentHistory,
-        { role: 'user', content: plannerUserContent },
-      ],
-      providerOptions: astraProviderOptions,
-      abortSignal,
-    });
-    totalStepsUsed += 1;
-
-    const compactPlanMarkdown = [
-      `### 1. Compact Build Plan (${plannerQaModelId})`,
-      plan.summary,
-      `- **Base (\`${plan.mainFramework.name}\`)**: ${plan.mainFramework.spec}`,
-      ...plan.components.map(
-        (c, i) =>
-          `- **${i + 1}. \`${c.partName}\`** @ \`${c.anchorPoint}\`${c.needsTurnaround ? ' *(+Multi-View)*' : ''}: ${c.spec}`
-      ),
-      `- **Lighting**: ${plan.lightingPlan}`,
-    ].join('\n');
-
-    emit({ type: 'text_delta', delta: `${compactPlanMarkdown}\n\n` });
-
-    // =========================================================================
-    // STAGE 2A: Build Main Base / Framework (1 focused DeepSeek agent)
-    // =========================================================================
-    emit({
-      type: 'status',
-      message: `Phase 2/4 — Building base (${plan.mainFramework.name})...`,
-    });
-    emit({
-      type: 'text_delta',
-      delta: `### 2. Isolated Sub-Agents (${builderModelId})\n`,
-    });
-
-    const baseMessages: ModelMessage[] = [
-      {
-        role: 'user',
-        content: [
-          `Build ONLY the main base/framework for this scene: ${plan.summary}`,
-          `Collection Name: ${plan.mainFramework.name}`,
-          `Geometry & Anchor Spec: ${plan.mainFramework.spec}`,
-          `Materials: ${plan.mainFramework.materials}`,
-          '',
-          'Clear default startup objects (Cube, Light, Camera), build this base inside its named collection, then call blender_get_scene_info so exact world bounding boxes are returned. Do NOT build any Part_* sub-components yet.',
-        ].join('\n'),
-      },
-    ];
-
-    const baseRes = await runToolLoop({
-      model: builderModel,
-      systemPrompt,
-      messages: baseMessages,
-      maxSteps: 4,
-      startStep: totalStepsUsed + 1,
-      ctx,
-      suppressTextStream: true,
-      abortSignal,
-    });
-    totalStepsUsed += baseRes.stepsUsed;
-    emit({
-      type: 'text_delta',
-      delta: `- ✓ Built \`${plan.mainFramework.name}\`\n`,
-    });
-
-    let baseSceneSummary = '';
-    try {
-      const info = await sandbox.callBlenderMcp<Record<string, unknown>>(
-        'get_scene_info'
-      );
-      baseSceneSummary = JSON.stringify(info).slice(0, 6000);
-    } catch {
-      baseSceneSummary = '{}';
+    const blenderRunning = await sandbox.isBlenderRunning().catch(() => false);
+    let blenderObjectsSummary = '';
+    if (blenderRunning) {
+      try {
+        const sceneInfo = await sandbox.callBlenderMcp<{
+          objects_count?: number;
+          objects?: Array<{ name: string; type: string }>;
+        }>('get_scene_info');
+        const names = (sceneInfo.objects || [])
+          .slice(0, 20)
+          .map((o) => `${o.name}(${o.type})`)
+          .join(', ');
+        blenderObjectsSummary = `${sceneInfo.objects_count ?? 0} objects [${names}]`;
+      } catch {
+        // ignore
+      }
     }
 
-    // =========================================================================
-    // STAGE 2B: N Parallel Isolated Sub-Agents (each receives ONLY its own part!)
-    // =========================================================================
-    emit({
-      type: 'status',
-      message: `Phase 2/4 — Running ${plan.components.length} isolated ${builderModelId} sub-agents in parallel...`,
+    const mentionedFiles = resolveFileMentions(prompt, workspaceFiles);
+    const workspaceStateBlock = buildWorkspaceStateSummary({
+      files: workspaceFiles,
+      mentionedFiles,
+      blenderRunning,
+      blenderObjectsSummary,
+      uploadedThisTurn: uploadedPaths,
+      existingArtifacts: artifactsHistory,
     });
 
-    const subAgentResults = await Promise.all(
-      plan.components.map(async (comp, idx) => {
-        const subSystemPrompt = [
-          systemPrompt,
-          '',
-          '---',
-          `# ISOLATED SUB-AGENT ROLE: ${comp.partName}`,
-          'You are responsible for building ONLY your assigned component inside the live Blender scene.',
-          'CRITICAL SAFETY RULES:',
-          '1. NEVER delete existing objects or call select_all(action="DELETE").',
-          `2. Put all objects you create into collection "${comp.partName}" using bmesh + bpy.data.meshes.new + bpy.data.objects.new (do not rely on global active selection).`,
-          '3. Position your component at its assigned anchorPoint relative to the main framework.',
-        ].join('\n');
-
-        const subPromptText = [
-          `Scene Context: ${plan.summary}`,
-          `Main Framework Bounds (already in scene): ${baseSceneSummary}`,
-          '',
-          `YOUR ASSIGNED COMPONENT ONLY: ${comp.partName}`,
-          `Anchor & Size: ${comp.anchorPoint}`,
-          `Detailed Spec: ${comp.spec}`,
-          comp.needsTurnaround
-            ? `First call generate_component_turnaround(component_name="${comp.partName}", visual_description="${(comp.turnaroundPrompt || comp.spec).replace(/"/g, "'")}") to extract a multi-view turnaround sheet, then model "${comp.partName}" accurately in 3D.`
-            : `Build "${comp.partName}" directly with rich bmesh/modifier geometry and Principled BSDF materials.`,
-        ].join('\n');
-
-        const subUserContent: UserContent =
-          images.length > 0
-            ? [
-                { type: 'text', text: subPromptText },
-                ...buildReferenceImageParts(images),
-              ]
-            : subPromptText;
-
-        const res = await runToolLoop({
-          model: builderModel,
-          systemPrompt: subSystemPrompt,
-          messages: [{ role: 'user', content: subUserContent }],
-          maxSteps: 5,
-          startStep: totalStepsUsed + 1 + idx * 5,
-          ctx,
-          suppressTextStream: true,
-          abortSignal,
-        });
-
-        emit({
-          type: 'text_delta',
-          delta: `- ✓ Built \`${comp.partName}\` (${res.stepsUsed} step${res.stepsUsed === 1 ? '' : 's'})\n`,
-        });
-
-        return res;
-      })
+    const highestExistingVersion = artifactsHistory.reduce(
+      (max, a) => Math.max(max, a.version || 0),
+      0
     );
 
-    totalStepsUsed += subAgentResults.reduce((acc, r) => acc + r.stepsUsed, 0);
-
-    // =========================================================================
-    // STAGE 2C: Combine All Sub-Components & Apply Lighting
-    // =========================================================================
-    emit({
-      type: 'status',
-      message: `Phase 3/4 — Combining all components onto ${plan.mainFramework.name} & setting lighting...`,
+    const systemPrompt = buildSystemPrompt(studioMode, {
+      mcpServers: mcpSession.serverNames,
     });
 
-    const combineRes = await runToolLoop({
-      model: builderModel,
-      systemPrompt,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            `All sub-components (${plan.components.map((c) => c.partName).join(', ')}) have been built in the scene.`,
-            `1. Call blender_get_scene_info to inspect every object's world-space bbox_min/bbox_max.`,
-            `2. Run blender_execute_code to snap/align any floating gaps so every Part_* physically contacts ${plan.mainFramework.name}, parent each part cleanly to the main framework root, and configure the lighting & camera: ${plan.lightingPlan}`,
-            `3. Capture blender_viewport_screenshot(view_angle="iso", render_mode="eevee") to verify the combined lit scene.`,
-          ].join('\n'),
-        },
-      ],
-      maxSteps: 4,
-      startStep: totalStepsUsed + 1,
-      ctx,
-      suppressTextStream: true,
+    const fullTools: ToolSet = {
+      ...agentToolDefinitions,
+      ...mcpSession.aiTools,
+    };
+
+    const subAgentTools: ToolSet = { ...fullTools };
+    delete subAgentTools.delegate_subagents;
+    delete subAgentTools.ask_user_question;
+
+    const ctx: ToolExecutionContext = {
+      step: 0,
+      sandbox,
+      referenceImages: images,
       abortSignal,
-    });
-    totalStepsUsed += combineRes.stepsUsed;
-    emit({
-      type: 'text_delta',
-      delta: `- ✓ Combined all parts & configured lighting\n\n`,
-    });
+      emit,
+      hasModifiedScene: false,
+      hasExportedFiles: false,
+      hasModifiedWorkspace: false,
+      nextArtifactVersion: highestExistingVersion + 1,
+      exportedArtifacts: [],
+      askedQuestion: false,
+      mcpSession,
+    };
 
-    // =========================================================================
-    // STAGE 3: QA Review & Direct Revision (openai/gpt-6.3-astra, low effort)
-    // =========================================================================
-    emit({
-      type: 'status',
-      message: `Phase 4/4 — ${plannerQaModelId} is running QA & revisions...`,
-    });
-    emit({
-      type: 'text_delta',
-      delta: `### 3. QA Review & Revisions (${plannerQaModelId})\n`,
-    });
-
-    let sceneInfoJson = '{}';
-    let qaShotBase64: string | null = null;
-
-    try {
-      const sceneInfo = await sandbox.callBlenderMcp<Record<string, unknown>>(
-        'get_scene_info'
-      );
-      sceneInfoJson = JSON.stringify(sceneInfo);
-    } catch {
-      // continue
-    }
-
-    try {
-      const qaShot = await sandbox.callBlenderMcp<BlenderViewportScreenshotResult>(
-        'get_viewport_screenshot',
-        {
-          view_angle: 'iso',
-          auto_frame: true,
-          render_mode: 'eevee',
-          width: 800,
-          height: 600,
-        }
-      );
-      qaShotBase64 = qaShot.image_base64;
+    ctx.runSubAgents = async (tasks: SubAgentTaskSpec[]) => {
       emit({
-        type: 'screenshot',
-        step: totalStepsUsed + 1,
-        source: 'viewport',
-        label: 'QA Inspection Render (iso · EEVEE)',
-        imageBase64: qaShot.image_base64,
+        type: 'status',
+        message: `Running ${tasks.length} parallel ${agentModelId} sub-agent${tasks.length === 1 ? '' : 's'}...`,
       });
-    } catch {
-      // continue
-    }
+      const results = await Promise.all(
+        tasks.map(async (task, idx) => {
+          const subSys = [
+            systemPrompt,
+            '',
+            '---',
+            `# SUB-AGENT ASSIGNMENT: ${task.name}${task.role ? ` (${task.role})` : ''}`,
+            'Execute ONLY your assigned slice safely. Never delete unrelated files in /workspace or unrelated Blender objects/collections.',
+          ].join('\n');
 
-    const qaSystemPrompt = [
-      systemPrompt,
+          const subUserContent: UserContent =
+            images.length > 0
+              ? [
+                  {
+                    type: 'text',
+                    text: `${workspaceStateBlock}\n\nAssigned Task (${task.name}):\n${task.instructions}`,
+                  },
+                  ...buildReferenceImageParts(images),
+                ]
+              : `${workspaceStateBlock}\n\nAssigned Task (${task.name}):\n${task.instructions}`;
+
+          const res = await runToolLoop({
+            model: agentModel,
+            systemPrompt: subSys,
+            messages: [{ role: 'user', content: subUserContent }],
+            tools: subAgentTools,
+            maxSteps: 6,
+            startStep: ctx.step + 1 + idx * 6,
+            ctx,
+            suppressTextStream: true,
+            abortSignal,
+          });
+
+          return `### Sub-Agent \`${task.name}\` (${res.stepsUsed} steps)\n${res.lastText || 'Completed.'}`;
+        })
+      );
+      return results.join('\n\n');
+    };
+
+    const recentHistory: ModelMessage[] = history
+      .filter((turn) => turn.content.trim().length > 0)
+      .slice(-10)
+      .map((turn): ModelMessage => ({
+        role: turn.role,
+        content: turn.content,
+      }));
+
+    const enrichedPromptText = [
+      workspaceStateBlock,
       '',
-      '---',
-      '# QA & REVISION DIRECTOR ROLE',
-      'Compare the current Blender scene & lit EEVEE render against the original prompt, reference image(s), and QA checklist.',
-      'Fix any missing parts, floating gaps, wrong proportions, or weak lighting directly with blender_execute_code, re-verify with blender_viewport_screenshot(render_mode="eevee"), and ALWAYS call blender_export_files at the end.',
-    ].join('\n');
+      `User Request: ${prompt}`,
+      images.length > 0
+        ? '\n[Inline Reference Image(s) Attached]: Study the attached visual references carefully (they have also been staged in /workspace/uploads/ for direct editing if needed).'
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
-    const qaUserParts: Array<
-      | { type: 'text'; text: string }
-      | { type: 'image'; image: string; mediaType: string }
-    > = [
-      {
-        type: 'text',
-        text: [
-          `Original User Prompt: ${prompt}`,
-          `Scene Summary: ${plan.summary}`,
-          `QA Checklist:\n${plan.qaChecklist.map((q) => `- ${q}`).join('\n')}`,
-          '',
-          `Scene Info:\n${sceneInfoJson.slice(0, 10000)}`,
-          '',
-          'Inspect the attached QA render (and original reference image if provided), fix any defects directly in Blender, and call blender_export_files.',
-        ].join('\n'),
-      },
-      ...buildReferenceImageParts(images),
-    ];
-
-    if (qaShotBase64) {
-      qaUserParts.push({
-        type: 'image',
-        image: qaShotBase64,
-        mediaType: 'image/png',
-      });
-    }
-
-    const qaBudget = Math.max(maxSteps - totalStepsUsed, 6);
-    try {
-      const qaRes = await runToolLoop({
-        model: plannerQaModel,
-        systemPrompt: qaSystemPrompt,
-        messages: [{ role: 'user', content: qaUserParts }],
-        maxSteps: qaBudget,
-        startStep: totalStepsUsed + 1,
-        ctx,
-        providerOptions: astraProviderOptions,
-        abortSignal,
-      });
-      totalStepsUsed += qaRes.stepsUsed;
-      if (qaRes.lastText) {
-        finalText = qaRes.lastText;
-      }
-    } catch (qaErr) {
-      if (abortSignal?.aborted) {
-        throw qaErr;
-      }
-      const msg = qaErr instanceof Error ? qaErr.message : String(qaErr);
-      emit({
-        type: 'text_delta',
-        delta: `\n\n*(QA phase ended early: ${msg} — exporting current scene...)*\n`,
-      });
-    }
-  } else {
-    // =========================================================================
-    // STANDARD MODE: Fast Single-Model Loop (deepseek/deepseek-v4.1-flash-1214)
-    // =========================================================================
     const initialUserContent: UserContent =
       images.length > 0
         ? [
-            {
-              type: 'text',
-              text: `${prompt}\n\n[User Reference Image(s) Attached]: Study the attached reference image(s) carefully for silhouette, proportions, materials, and lighting.`,
-            },
+            { type: 'text', text: enrichedPromptText },
             ...buildReferenceImageParts(images),
           ]
-        : prompt;
+        : enrichedPromptText;
 
     const messages: ModelMessage[] = [
       ...recentHistory,
-      {
-        role: 'user',
-        content: initialUserContent,
-      },
+      { role: 'user', content: initialUserContent },
     ];
 
-    const stdRes = await runToolLoop({
-      model: builderModel,
-      systemPrompt,
-      messages,
-      maxSteps,
-      startStep: 1,
-      ctx,
-      abortSignal,
-    });
-    totalStepsUsed = stdRes.stepsUsed;
-    finalText = stdRes.lastText;
-  }
+    let totalStepsUsed = 0;
+    let finalText = '';
 
-  // Guarantee exported .glb and .blend exist if geometry was modified
-  if (ctx.hasModifiedScene && !ctx.hasExportedFiles) {
-    emit({
-      type: 'status',
-      message: 'Auto-exporting final verified model.glb and model.blend...',
-    });
-    try {
-      const exported = await sandbox.callBlenderMcp<BlenderExportResult>(
-        'export_files',
-        { include_lights_cameras: false }
-      );
-      emit({
-        type: 'export_ready',
-        sandboxId: sandbox.id,
-        glbSizeBytes: exported.glb_size_bytes,
-        blendSizeBytes: exported.blend_size_bytes,
-        exportedObjects: exported.exported_objects,
-        timestamp: Date.now(),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+    if (studioMode === 'plan') {
       emit({
         type: 'status',
-        message: `Auto-export warning: ${msg}`,
+        message: `Plan-First Mode (${agentModelId}): Inspecting workspace and drafting execution plan...`,
       });
-    }
-  }
 
-  emit({
-    type: 'done',
-    stepsUsed: totalStepsUsed,
-    finalText,
-  });
+      const planRes = await runToolLoop({
+        model: agentModel,
+        systemPrompt,
+        messages,
+        tools: readOnlyPlanToolDefinitions,
+        maxSteps,
+        startStep: 1,
+        ctx,
+        abortSignal,
+      });
+
+      totalStepsUsed = planRes.stepsUsed;
+      finalText = planRes.lastText;
+
+      if (!ctx.askedQuestion && finalText) {
+        const extractedSteps = finalText
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => /^(\d+[.)]|[-*])\s+/.test(line))
+          .map((line) => line.replace(/^(\d+[.)]|[-*])\s+/, ''))
+          .slice(0, 8);
+
+        emit({
+          type: 'plan_proposed',
+          summary: finalText.split('\n')[0]?.replace(/^#+\s*/, '') || 'Proposed Execution Plan',
+          approvedPrompt: `Execute the approved plan:\n\n${finalText}`,
+          steps: extractedSteps,
+        });
+      }
+    } else if (studioMode === 'deep') {
+      emit({
+        type: 'status',
+        message: `Deep Studio + QA (${agentModelId}): Planning, building, and verifying in VM...`,
+      });
+
+      const buildBudget = Math.max(maxSteps - 6, 16);
+      const buildRes = await runToolLoop({
+        model: agentModel,
+        systemPrompt,
+        messages,
+        tools: fullTools,
+        maxSteps: buildBudget,
+        startStep: 1,
+        ctx,
+        abortSignal,
+      });
+
+      totalStepsUsed += buildRes.stepsUsed;
+      finalText = buildRes.lastText;
+
+      // Phase 2: Automatic Visual QA & Revision Pass (runs when outputs were produced and no question paused the loop)
+      const producedArtifacts = ctx.exportedArtifacts || [];
+      if (
+        !ctx.askedQuestion &&
+        (producedArtifacts.length > 0 || ctx.hasModifiedScene)
+      ) {
+        emit({
+          type: 'status',
+          message: `Deep Studio QA Pass (${qaModelId}): Inspecting output quality & refining defects...`,
+        });
+
+        const latestArtifact = producedArtifacts[producedArtifacts.length - 1];
+        const qaPromptLines = [
+          '### Visual QA & Revision Check',
+          `Original User Request: ${prompt}`,
+          latestArtifact
+            ? `Latest Exported Artifact: ${latestArtifact.path} (v${latestArtifact.version}, ${latestArtifact.kind}, "${latestArtifact.label}")`
+            : 'Blender 3D scene was modified.',
+          '',
+          'Inspect the result visually (`vm_inspect_media` on the exported image/video, or `blender_viewport_screenshot(render_mode="eevee")` if 3D).',
+          '- If everything matches the user request cleanly with no defects, respond concisely confirming the QA check passed (do NOT re-export unchanged files).',
+          '- If you spot ANY defect (misalignment, clipped text, bad color/lighting, audio/frame issues, floating 3D parts), fix it directly now, re-verify visually, and export a refined version.',
+        ].join('\n');
+
+        const qaMessages: ModelMessage[] = [
+          ...messages.slice(-6),
+          { role: 'user', content: qaPromptLines },
+        ];
+
+        try {
+          const qaRes = await runToolLoop({
+            model: qaModel,
+            systemPrompt,
+            messages: qaMessages,
+            tools: fullTools,
+            maxSteps: 6,
+            startStep: totalStepsUsed + 1,
+            ctx,
+            abortSignal,
+          });
+          totalStepsUsed += qaRes.stepsUsed;
+          if (qaRes.lastText) {
+            finalText = qaRes.lastText;
+          }
+        } catch (qaErr) {
+          if (abortSignal?.aborted) throw qaErr;
+          const msg = qaErr instanceof Error ? qaErr.message : String(qaErr);
+          emit({
+            type: 'status',
+            message: `QA check note: ${msg}`,
+          });
+        }
+      }
+    } else {
+      // FAST AGENT MODE
+      emit({
+        type: 'status',
+        message: `Fast Agent (${agentModelId}) is working inside the Creative VM...`,
+      });
+
+      const fastRes = await runToolLoop({
+        model: agentModel,
+        systemPrompt,
+        messages,
+        tools: fullTools,
+        maxSteps,
+        startStep: 1,
+        ctx,
+        abortSignal,
+      });
+      totalStepsUsed = fastRes.stepsUsed;
+      finalText = fastRes.lastText;
+    }
+
+    // Guarantee exported .glb and .blend exist if Blender geometry was modified without explicit export
+    if (ctx.hasModifiedScene && !ctx.hasExportedFiles && studioMode !== 'plan') {
+      emit({
+        type: 'status',
+        message: 'Auto-exporting final verified 3D model (.glb + .blend)...',
+      });
+      try {
+        const version = ctx.nextArtifactVersion ?? 1;
+        const basename = `v${version}_model`;
+        const exported = await sandbox.callBlenderMcp<BlenderExportResult>(
+          'export_files',
+          {
+            include_lights_cameras: false,
+            output_dir: '/workspace/exports',
+            basename,
+          }
+        );
+        const ts = Date.now();
+        emit({
+          type: 'export_ready',
+          sandboxId: sandbox.id,
+          glbSizeBytes: exported.glb_size_bytes,
+          blendSizeBytes: exported.blend_size_bytes,
+          exportedObjects: exported.exported_objects,
+          timestamp: ts,
+        });
+        emit({
+          type: 'artifact_exported',
+          sandboxId: sandbox.id,
+          artifact: {
+            id: `art-${ts}-v${version}`,
+            version,
+            filename: `${basename}.glb`,
+            path: exported.glb_path || `/workspace/exports/${basename}.glb`,
+            kind: '3d',
+            mimeType: 'model/gltf-binary',
+            sizeBytes: exported.glb_size_bytes,
+            label: `3D Model v${version}`,
+            companionBlendPath:
+              exported.blend_path || `/workspace/exports/${basename}.blend`,
+            metadata: {
+              exported_objects: exported.exported_objects,
+              blend_size_bytes: exported.blend_size_bytes,
+            },
+            timestamp: ts,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emit({
+          type: 'status',
+          message: `Auto-export warning: ${msg}`,
+        });
+      }
+    }
+
+    emit({
+      type: 'done',
+      stepsUsed: totalStepsUsed,
+      finalText,
+    });
+  } finally {
+    await mcpSession.close().catch(() => {});
+  }
 }
+
+/** Backwards-compatible alias */
+export const runBlenderAgent = runCreativeAgent;
+export type RunBlenderAgentOptions = RunCreativeAgentOptions;
