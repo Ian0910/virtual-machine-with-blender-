@@ -2,20 +2,49 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Sandbox, CommandExitError } from '@e2b/desktop';
 import {
-  BlenderSandbox,
+  CommandExecResult,
+  CreativeSandbox,
+  DesktopAppName,
   KeyboardActionParams,
+  MediaInspectionResult,
   MouseActionParams,
+  WorkspaceFileEntry,
+  classifyMediaKind,
+  guessMimeType,
+  normalizeWorkspacePath,
 } from './types';
 
 const REMOTE_DIR = '/tmp/blender-builder';
 const REMOTE_ADDON = `${REMOTE_DIR}/blender_mcp_addon.py`;
 const REMOTE_CLI = `${REMOTE_DIR}/mcp_cli.py`;
+const REMOTE_INSPECTOR = `${REMOTE_DIR}/media_inspector.py`;
 const PREBAKED_CLI = '/opt/blender-builder/mcp_cli.py';
+const PREBAKED_INSPECTOR = '/opt/blender-builder/media_inspector.py';
 const EXPORT_DIR = '/tmp/exports';
+const WORKSPACE_DIR = '/workspace';
+
+const LAZY_APT_PACKAGES: Record<string, string> = {
+  ffmpeg: 'ffmpeg',
+  ffprobe: 'ffmpeg',
+  convert: 'imagemagick',
+  magick: 'imagemagick',
+  gimp: 'gimp',
+  inkscape: 'inkscape',
+  mpv: 'mpv',
+  feh: 'feh',
+  sox: 'sox',
+  'rsvg-convert': 'librsvg2-bin',
+  blender: 'blender xdotool libgl1-mesa-dri',
+};
 
 function getSandboxTimeoutMs(): number {
   const parsed = Number(process.env.SANDBOX_TIMEOUT_MS);
   return Number.isFinite(parsed) && parsed >= 60_000 ? parsed : 600_000;
+}
+
+function shouldPrewarmBlender(): boolean {
+  const raw = process.env.PREWARM_BLENDER?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
 }
 
 function mapKeyForE2b(raw: string): string | string[] {
@@ -28,12 +57,25 @@ function mapKeyForE2b(raw: string): string | string[] {
   return raw;
 }
 
-export class E2bBlenderSandbox implements BlenderSandbox {
+function shellEscape(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function classifyFolder(remotePath: string): WorkspaceFileEntry['folder'] {
+  if (remotePath.startsWith('/workspace/uploads/')) return 'uploads';
+  if (remotePath.startsWith('/workspace/work/')) return 'work';
+  if (remotePath.startsWith('/workspace/exports/')) return 'exports';
+  return 'other';
+}
+
+export class E2bBlenderSandbox implements CreativeSandbox {
   readonly id: string;
   readonly provider = 'e2b' as const;
   readonly streamUrl: string | null;
   private readonly desktop: Sandbox;
   private cliPath: string = REMOTE_CLI;
+  private inspectorPath: string = REMOTE_INSPECTOR;
+  private workspaceInitialized = false;
 
   private constructor(desktop: Sandbox, streamUrl: string | null) {
     this.desktop = desktop;
@@ -56,7 +98,7 @@ export class E2bBlenderSandbox implements BlenderSandbox {
 
     onProgress?.(
       template
-        ? `Booting pre-baked Blender microVM (${template})...`
+        ? `Booting pre-baked Creative Studio microVM (${template})...`
         : 'Booting E2B Linux Desktop microVM...'
     );
 
@@ -84,7 +126,14 @@ export class E2bBlenderSandbox implements BlenderSandbox {
     });
 
     const instance = new E2bBlenderSandbox(desktop, streamUrl);
-    await instance.ensureBlenderReady(onProgress);
+    await instance.ensureWorkspaceReady(onProgress);
+
+    if (shouldPrewarmBlender()) {
+      void instance.ensureBlenderReady().catch(() => {
+        // Background pre-warm failure will surface cleanly if Blender is invoked
+      });
+    }
+
     return instance;
   }
 
@@ -97,47 +146,40 @@ export class E2bBlenderSandbox implements BlenderSandbox {
       apiKey,
       requestTimeoutMs: 120_000,
     });
-    // Extend sandbox lifetime on active reconnection so long complex builds don't expire
     try {
       await desktop.setTimeout(getSandboxTimeoutMs());
     } catch {
       // ignore if timeout extension fails
     }
-    return new E2bBlenderSandbox(desktop, null);
+    const instance = new E2bBlenderSandbox(desktop, null);
+    await instance.resolveHelperPaths();
+    return instance;
   }
 
-  private async resolveCliPath(): Promise<string> {
+  private async resolveHelperPaths(): Promise<void> {
     if (await this.desktop.files.exists(PREBAKED_CLI)) {
       this.cliPath = PREBAKED_CLI;
-      return PREBAKED_CLI;
+    } else {
+      this.cliPath = REMOTE_CLI;
     }
-    this.cliPath = REMOTE_CLI;
-    return REMOTE_CLI;
-  }
-
-  private async tryPing(): Promise<boolean> {
-    try {
-      const res = await this.callBlenderMcp<{ ok: boolean }>('ping');
-      return Boolean(res?.ok);
-    } catch {
-      return false;
+    if (await this.desktop.files.exists(PREBAKED_INSPECTOR)) {
+      this.inspectorPath = PREBAKED_INSPECTOR;
+    } else {
+      this.inspectorPath = REMOTE_INSPECTOR;
     }
   }
 
-  async ensureBlenderReady(
+  async ensureWorkspaceReady(
     onProgress?: (message: string) => void
   ): Promise<void> {
-    await this.resolveCliPath();
+    if (this.workspaceInitialized) return;
 
-    // Fast path: Blender + MCP TCP socket already running
-    if (await this.desktop.files.exists(this.cliPath)) {
-      if (await this.tryPing()) {
-        return;
-      }
-    }
+    onProgress?.('Preparing /workspace directories & VM helper scripts...');
+    await this.desktop.commands.run(
+      'mkdir -p /workspace/uploads /workspace/work /workspace/exports /tmp/exports /tmp/blender-builder || (sudo mkdir -p /workspace/uploads /workspace/work /workspace/exports && sudo chmod -R 777 /workspace)',
+      { timeoutMs: 30_000 }
+    );
 
-    // Stage latest MCP addon & CLI scripts into /tmp/blender-builder
-    onProgress?.('Staging Blender MCP socket bridge inside VM...');
     const localVmDir = path.join(process.cwd(), 'vm');
     const addonCode = fs.readFileSync(
       path.join(localVmDir, 'blender_mcp_addon.py'),
@@ -147,28 +189,92 @@ export class E2bBlenderSandbox implements BlenderSandbox {
       path.join(localVmDir, 'mcp_cli.py'),
       'utf-8'
     );
+    const inspectorCode = fs.readFileSync(
+      path.join(localVmDir, 'media_inspector.py'),
+      'utf-8'
+    );
+    const extractorCode = fs.readFileSync(
+      path.join(localVmDir, 'image_extractor.py'),
+      'utf-8'
+    );
 
-    await this.desktop.files.makeDir(REMOTE_DIR);
-    await this.desktop.files.makeDir(EXPORT_DIR);
     await this.desktop.files.write([
       { path: REMOTE_ADDON, data: addonCode },
       { path: REMOTE_CLI, data: cliCode },
+      { path: REMOTE_INSPECTOR, data: inspectorCode },
+      { path: `${REMOTE_DIR}/image_extractor.py`, data: extractorCode },
     ]);
-    this.cliPath = REMOTE_CLI;
 
-    // Ensure Blender binary is installed (instant if using custom template; auto-installs on stock E2B desktop)
-    const hasBlender = await this.checkCommand('command -v blender');
-    if (!hasBlender) {
-      onProgress?.(
-        'Installing Blender inside VM (first-run bootstrap; run `npm run vm:build-e2b` later for 1.5s boots)...'
+    this.cliPath = REMOTE_CLI;
+    this.inspectorPath = REMOTE_INSPECTOR;
+    this.workspaceInitialized = true;
+  }
+
+  private async checkCommand(cmd: string): Promise<boolean> {
+    try {
+      const res = await this.desktop.commands.run(cmd);
+      return res.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async isBlenderRunning(): Promise<boolean> {
+    try {
+      const cli = (await this.desktop.files.exists(this.cliPath))
+        ? this.cliPath
+        : PREBAKED_CLI;
+      if (!(await this.desktop.files.exists(cli))) {
+        return false;
+      }
+      const payloadB64 = Buffer.from(
+        JSON.stringify({ command: 'ping', params: {} }),
+        'utf-8'
+      ).toString('base64');
+      const res = await this.desktop.commands.run(
+        `python3 ${cli} ${payloadB64}`,
+        { timeoutMs: 5_000 }
       );
-      await this.desktop.commands.run(
-        'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq blender xdotool libgl1-mesa-dri',
-        { timeoutMs: 0, requestTimeoutMs: 300_000 }
-      );
+      const lastLine = res.stdout.trim().split('\n').pop() || '';
+      const parsed = JSON.parse(lastLine) as { status?: string; result?: { ok?: boolean } };
+      return parsed.status === 'ok' && Boolean(parsed.result?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async ensureToolInstalled(
+    binary: string,
+    onProgress?: (message: string) => void
+  ): Promise<void> {
+    const clean = binary.trim().toLowerCase();
+    if (await this.checkCommand(`command -v ${shellEscape(clean)}`)) {
+      return;
+    }
+    const pkg = LAZY_APT_PACKAGES[clean];
+    if (!pkg) {
+      return;
+    }
+    onProgress?.(
+      `Lazily installing ${clean} inside VM (pre-bake via \`npm run vm:build-e2b\` for instant startups)...`
+    );
+    await this.desktop.commands.run(
+      `sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${pkg}`,
+      { timeoutMs: 0, requestTimeoutMs: 300_000 }
+    );
+  }
+
+  async ensureBlenderReady(
+    onProgress?: (message: string) => void
+  ): Promise<void> {
+    await this.ensureWorkspaceReady(onProgress);
+
+    if (await this.isBlenderRunning()) {
+      return;
     }
 
-    // Launch Blender GUI on the virtual desktop display with MCP socket bridge
+    await this.ensureToolInstalled('blender', onProgress);
+
     onProgress?.('Launching Blender GUI on virtual desktop...');
     const display = this.desktop.display || ':0';
     await this.desktop.commands.run(
@@ -176,10 +282,9 @@ export class E2bBlenderSandbox implements BlenderSandbox {
       { background: true }
     );
 
-    // Poll MCP socket until Blender's main UI loop responds
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      if (await this.tryPing()) {
+      if (await this.isBlenderRunning()) {
         onProgress?.('Blender GUI & MCP socket ready!');
         return;
       }
@@ -198,13 +303,194 @@ export class E2bBlenderSandbox implements BlenderSandbox {
     );
   }
 
-  private async checkCommand(cmd: string): Promise<boolean> {
+  async execCommand(
+    command: string,
+    opts?: { cwd?: string; timeoutMs?: number }
+  ): Promise<CommandExecResult> {
+    await this.ensureWorkspaceReady();
+    const cwd = opts?.cwd ? normalizeWorkspacePath(opts.cwd) : WORKSPACE_DIR;
+    const timeoutMs = opts?.timeoutMs ?? 120_000;
+    const display = this.desktop.display || ':0';
+    const wrapped = `cd ${shellEscape(cwd)} && DISPLAY=${shellEscape(display)} LIBGL_ALWAYS_SOFTWARE=1 bash -lc ${shellEscape(command)}`;
+
     try {
-      const res = await this.desktop.commands.run(cmd);
-      return res.exitCode === 0;
-    } catch {
-      return false;
+      const res = await this.desktop.commands.run(wrapped, {
+        timeoutMs: Math.min(Math.max(timeoutMs, 5_000), 300_000),
+        requestTimeoutMs: 300_000,
+      });
+      return {
+        exitCode: res.exitCode ?? 0,
+        stdout: (res.stdout || '').slice(-32_000),
+        stderr: (res.stderr || '').slice(-16_000),
+      };
+    } catch (err) {
+      if (err instanceof CommandExitError) {
+        return {
+          exitCode: err.exitCode,
+          stdout: (err.stdout || '').slice(-32_000),
+          stderr: (err.stderr || '').slice(-16_000),
+        };
+      }
+      throw err;
     }
+  }
+
+  async listWorkspaceFiles(): Promise<WorkspaceFileEntry[]> {
+    await this.ensureWorkspaceReady();
+    const pyScript = [
+      'import json, os',
+      'root = "/workspace"',
+      'out = []',
+      'for dp, _, fns in os.walk(root):',
+      '    for fn in fns:',
+      '        if fn.startswith("."): continue',
+      '        fp = os.path.join(dp, fn)',
+      '        if os.path.isfile(fp):',
+      '            st = os.stat(fp)',
+      '            out.append({"path": fp, "name": fn, "sizeBytes": st.st_size, "updatedAt": int(st.st_mtime * 1000)})',
+      'out.sort(key=lambda x: x["updatedAt"], reverse=True)',
+      'print(json.dumps(out))',
+    ].join('\n');
+
+    const res = await this.desktop.commands.run(
+      `python3 -c ${shellEscape(pyScript)}`,
+      { timeoutMs: 15_000 }
+    );
+    const raw = JSON.parse(res.stdout.trim() || '[]') as Array<{
+      path: string;
+      name: string;
+      sizeBytes: number;
+      updatedAt: number;
+    }>;
+
+    return raw.map((item) => ({
+      path: item.path,
+      name: item.name,
+      folder: classifyFolder(item.path),
+      sizeBytes: item.sizeBytes,
+      mimeType: guessMimeType(item.path),
+      kind: classifyMediaKind(item.path),
+      updatedAt: item.updatedAt,
+    }));
+  }
+
+  async readWorkspaceFile(remotePath: string): Promise<Uint8Array> {
+    const safePath = normalizeWorkspacePath(remotePath);
+    const exists = await this.desktop.files.exists(safePath);
+    if (!exists) {
+      throw new Error(`File not found in VM: ${safePath}`);
+    }
+    return await this.desktop.files.read(safePath, { format: 'bytes' });
+  }
+
+  async writeWorkspaceFile(
+    remotePath: string,
+    data: Uint8Array | string
+  ): Promise<WorkspaceFileEntry> {
+    await this.ensureWorkspaceReady();
+    const safePath = normalizeWorkspacePath(remotePath);
+    const dir = path.posix.dirname(safePath);
+    await this.desktop.files.makeDir(dir);
+
+    if (typeof data === 'string') {
+      await this.desktop.files.write(safePath, data);
+      const sizeBytes = Buffer.byteLength(data, 'utf-8');
+      return {
+        path: safePath,
+        name: path.posix.basename(safePath),
+        folder: classifyFolder(safePath),
+        sizeBytes,
+        mimeType: guessMimeType(safePath),
+        kind: classifyMediaKind(safePath),
+        updatedAt: Date.now(),
+      };
+    }
+
+    const buf = Buffer.from(data);
+    const arrayBuffer = buf.buffer.slice(
+      buf.byteOffset,
+      buf.byteOffset + buf.byteLength
+    );
+    await this.desktop.files.write(safePath, arrayBuffer);
+    return {
+      path: safePath,
+      name: path.posix.basename(safePath),
+      folder: classifyFolder(safePath),
+      sizeBytes: buf.byteLength,
+      mimeType: guessMimeType(safePath),
+      kind: classifyMediaKind(safePath),
+      updatedAt: Date.now(),
+    };
+  }
+
+  async inspectMedia(remotePath: string): Promise<MediaInspectionResult> {
+    await this.ensureWorkspaceReady();
+    const safePath = normalizeWorkspacePath(remotePath);
+    const kind = classifyMediaKind(safePath);
+    if (kind === 'video' || kind === 'audio') {
+      await this.ensureToolInstalled('ffmpeg');
+    }
+
+    let stdout = '';
+    let stderr = '';
+    try {
+      const res = await this.desktop.commands.run(
+        `python3 ${shellEscape(this.inspectorPath)} ${shellEscape(safePath)}`,
+        { timeoutMs: 60_000 }
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (err) {
+      if (err instanceof CommandExitError) {
+        stdout = err.stdout;
+        stderr = err.stderr;
+      } else {
+        throw err;
+      }
+    }
+
+    const lastLine = stdout.trim().split('\n').pop() || '';
+    if (!lastLine) {
+      throw new Error(`Media inspection returned empty output. Stderr: ${stderr}`);
+    }
+    const parsed = JSON.parse(lastLine) as {
+      status: 'ok' | 'error';
+      result?: MediaInspectionResult;
+      error?: string;
+    };
+    if (parsed.status !== 'ok' || !parsed.result) {
+      throw new Error(parsed.error || `Failed to inspect media: ${safePath}`);
+    }
+    return parsed.result;
+  }
+
+  async openDesktopApp(
+    app: DesktopAppName,
+    targetFile?: string,
+    onProgress?: (message: string) => void
+  ): Promise<string> {
+    await this.ensureWorkspaceReady(onProgress);
+    if (app === 'blender') {
+      await this.ensureBlenderReady(onProgress);
+      return 'Blender 4.2 GUI & MCP bridge is running on virtual desktop.';
+    }
+
+    await this.ensureToolInstalled(app, onProgress);
+    const safeTarget = targetFile ? normalizeWorkspacePath(targetFile) : '';
+    const display = this.desktop.display || ':0';
+    const targetArg = safeTarget ? ` ${shellEscape(safeTarget)}` : '';
+    const cmdMap: Record<Exclude<DesktopAppName, 'blender'>, string> = {
+      gimp: `gimp --no-splash${targetArg}`,
+      inkscape: `inkscape${targetArg}`,
+      mpv: `mpv --loop=inf --geometry=960x540+160+90${targetArg}`,
+      feh: `feh --scale-down --geometry 960x540+160+90${targetArg}`,
+    };
+
+    await this.desktop.commands.run(
+      `DISPLAY=${shellEscape(display)} LIBGL_ALWAYS_SOFTWARE=1 ${cmdMap[app]} >/tmp/${app}.log 2>&1`,
+      { background: true }
+    );
+    return `Launched ${app}${safeTarget ? ` with ${safeTarget}` : ''} on virtual desktop.`;
   }
 
   async desktopScreenshot(): Promise<Buffer> {
@@ -260,6 +546,10 @@ export class E2bBlenderSandbox implements BlenderSandbox {
     command: string,
     params: Record<string, unknown> = {}
   ): Promise<T> {
+    if (command !== 'ping') {
+      await this.ensureBlenderReady();
+    }
+
     const payloadB64 = Buffer.from(
       JSON.stringify({ command, params }),
       'utf-8'

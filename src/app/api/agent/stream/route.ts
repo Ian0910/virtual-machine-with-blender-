@@ -2,11 +2,19 @@ import { NextRequest } from 'next/server';
 import {
   AgentStreamEvent,
   ConversationHistoryTurn,
+  ExportedArtifact,
   ReferenceImageInput,
 } from '@/lib/agent/events';
-import { runBlenderAgent } from '@/lib/agent/runner';
-import { connectBlenderSandbox, createBlenderSandbox } from '@/lib/sandbox';
-import type { BuilderMode } from '@/lib/skills-loader';
+import { runCreativeAgent } from '@/lib/agent/runner';
+import {
+  connectCreativeSandbox,
+  createCreativeSandbox,
+  normalizeWorkspacePath,
+} from '@/lib/sandbox';
+import {
+  type BuilderMode,
+  normalizeStudioMode,
+} from '@/lib/skills-loader';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -14,6 +22,8 @@ export const maxDuration = 300;
 interface StreamRequestBody {
   prompt?: string;
   images?: ReferenceImageInput[];
+  uploadedPaths?: string[];
+  artifactsHistory?: ExportedArtifact[];
   mode?: BuilderMode;
   sandboxId?: string | null;
   history?: ConversationHistoryTurn[];
@@ -22,17 +32,31 @@ interface StreamRequestBody {
 export async function POST(req: NextRequest) {
   const body = (await req.json()) as StreamRequestBody;
   const images = Array.isArray(body.images)
-    ? body.images.filter((img) => img && typeof img.base64 === 'string' && img.base64.length > 0).slice(0, 4)
+    ? body.images
+        .filter(
+          (img) => img && typeof img.base64 === 'string' && img.base64.length > 0
+        )
+        .slice(0, 4)
     : [];
+  const uploadedPaths = Array.isArray(body.uploadedPaths)
+    ? body.uploadedPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : [];
+  const artifactsHistory = Array.isArray(body.artifactsHistory)
+    ? body.artifactsHistory
+    : [];
+
   const prompt =
     body.prompt?.trim() ||
-    (images.length > 0
-      ? 'Build a detailed 3D Blender model matching the attached reference image(s).'
+    (images.length > 0 || uploadedPaths.length > 0
+      ? 'Inspect the attached media file(s) and enhance or build according to their contents.'
       : '');
 
   if (!prompt) {
     return new Response(
-      JSON.stringify({ type: 'error', message: 'Prompt or reference image is required.' }) + '\n',
+      JSON.stringify({
+        type: 'error',
+        message: 'Prompt or attached media file is required.',
+      }) + '\n',
       {
         status: 400,
         headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
@@ -57,14 +81,14 @@ export async function POST(req: NextRequest) {
         if (body.sandboxId) {
           emit({
             type: 'status',
-            message: `Reconnecting to Blender VM (${body.sandboxId})...`,
+            message: `Reconnecting to Creative VM (${body.sandboxId})...`,
           });
-          sandbox = await connectBlenderSandbox(body.sandboxId);
-          await sandbox.ensureBlenderReady((msg) =>
+          sandbox = await connectCreativeSandbox(body.sandboxId);
+          await sandbox.ensureWorkspaceReady((msg) =>
             emit({ type: 'status', message: msg })
           );
         } else {
-          sandbox = await createBlenderSandbox((msg) =>
+          sandbox = await createCreativeSandbox((msg) =>
             emit({ type: 'status', message: msg })
           );
           emit({
@@ -75,23 +99,38 @@ export async function POST(req: NextRequest) {
           });
         }
 
-        const mode: BuilderMode =
-          images.length > 0 || body.mode === 'complex' ? 'complex' : 'standard';
+        // Automatically stage inline pasted/dropped images into /workspace/uploads/
+        // so VM image/video tools can edit them directly as real files too
+        const stagedPaths = [...uploadedPaths];
+        for (let i = 0; i < images.length; i++) {
+          const img = images[i];
+          const ext = img.mediaType === 'image/png' ? '.png' : '.jpg';
+          const rawName = img.name
+            ? img.name.replace(/[^a-zA-Z0-9._-]/g, '_')
+            : `pasted_${Date.now()}_${i + 1}${ext}`;
+          const targetPath = normalizeWorkspacePath(`/workspace/uploads/${rawName}`);
+          if (!stagedPaths.includes(targetPath)) {
+            try {
+              const rawBytes = Buffer.from(
+                img.base64.replace(/^data:[^;]+;base64,/, ''),
+                'base64'
+              );
+              await sandbox.writeWorkspaceFile(targetPath, rawBytes);
+              stagedPaths.push(targetPath);
+            } catch {
+              // Non-fatal; image is still passed inline to the model
+            }
+          }
+        }
 
-        emit({
-          type: 'status',
-          message:
-            images.length > 0
-              ? 'Reference Image + Complex Mode (30 steps): Analyzing components & building in parallel...'
-              : mode === 'complex'
-              ? 'Complex Mode (30 steps): Planning & parallel component build with deepseek/deepseek-v4.1-flash-1214...'
-              : 'AI agent (deepseek/deepseek-v4.1-flash-1214) is building in Blender...',
-        });
+        const studioMode = normalizeStudioMode(body.mode);
 
-        await runBlenderAgent({
+        await runCreativeAgent({
           prompt,
           images,
-          mode,
+          uploadedPaths: stagedPaths,
+          artifactsHistory,
+          mode: studioMode,
           history: body.history || [],
           sandbox,
           emit,

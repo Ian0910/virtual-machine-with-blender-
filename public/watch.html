@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>香港宣傳片 — Only in Hong Kong</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #090b10;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      box-sizing: border-box;
+    }
+    .card {
+      width: 100%;
+      max-width: 960px;
+      background: #0d1018;
+      border: 1px solid #1e293b;
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid #1e293b;
+      background: #0b0e15;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .sub {
+      font-size: 12px;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #f97316;
+      color: #fff;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 8px;
+    }
+    .btn:hover {
+      background: #fb923c;
+    }
+    video {
+      width: 100%;
+      display: block;
+      background: #000;
+      aspect-ratio: 16 / 9;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div>
+        <div class="title">香港宣傳片 — Only in Hong Kong (1280×720 · 27.2s)</div>
+        <div class="sub">H.264 MP4 + AAC Stereo • Built in VM</div>
+      </div>
+      <a class="btn" href="/demos/hong_kong_promo.mp4" download="hong_kong_promo.mp4">
+        Download MP4
+      </a>
+    </div>
+    <video src="/demos/hong_kong_promo.mp4" controls autoplay playsinline></video>
+  </div>
+</body>
+</html>

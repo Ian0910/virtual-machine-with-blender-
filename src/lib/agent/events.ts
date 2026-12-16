@@ -1,3 +1,32 @@
+import type { MediaKind, WorkspaceFileEntry } from '@/lib/sandbox/types';
+
+export interface TodoStepItem {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done';
+}
+
+export interface ExportedArtifact {
+  id: string;
+  version: number;
+  filename: string;
+  path: string;
+  kind: Exclude<MediaKind, 'code'>;
+  mimeType: string;
+  sizeBytes: number;
+  label: string;
+  compareBeforePath?: string;
+  companionBlendPath?: string;
+  metadata?: Record<string, unknown>;
+  timestamp: number;
+}
+
+export interface AgentQuestionPayload {
+  question: string;
+  options: string[];
+  recommendedIndex?: number;
+}
+
 export type AgentStreamEvent =
   | {
       type: 'status';
@@ -31,10 +60,33 @@ export type AgentStreamEvent =
   | {
       type: 'screenshot';
       step: number;
-      source: 'viewport' | 'desktop' | 'reference';
+      source: 'viewport' | 'desktop' | 'reference' | 'media';
       label: string;
       imageBase64: string;
       mediaType?: string;
+    }
+  | {
+      type: 'todo_updated';
+      steps: TodoStepItem[];
+    }
+  | {
+      type: 'artifact_exported';
+      sandboxId: string;
+      artifact: ExportedArtifact;
+    }
+  | {
+      type: 'workspace_updated';
+      files: WorkspaceFileEntry[];
+    }
+  | {
+      type: 'plan_proposed';
+      summary: string;
+      approvedPrompt: string;
+      steps: string[];
+    }
+  | {
+      type: 'question_asked';
+      payload: AgentQuestionPayload;
     }
   | {
       type: 'export_ready';

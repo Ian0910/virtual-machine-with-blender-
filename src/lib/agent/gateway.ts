@@ -1,7 +1,7 @@
 import { createGateway } from '@ai-sdk/gateway';
 
 export const DEFAULT_MODEL_ID = 'deepseek/deepseek-v4.1-flash-1214';
-export const DEFAULT_PLANNER_QA_MODEL_ID = 'openai/gpt-6.3-astra';
+export const DEFAULT_PLANNER_QA_MODEL_ID = DEFAULT_MODEL_ID;
 export const DEFAULT_IMAGE_MODEL_ID = 'google/gemini-3.1-flash-image';
 
 /**
@@ -19,7 +19,7 @@ export function getConfiguredModelId(): string {
 }
 
 export function getConfiguredPlannerQaModelId(): string {
-  return process.env.PLANNER_QA_MODEL?.trim() || DEFAULT_PLANNER_QA_MODEL_ID;
+  return process.env.PLANNER_QA_MODEL?.trim() || getConfiguredModelId();
 }
 
 export function getConfiguredPlannerQaReasoningEffort():
