@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>敦煌歷史故事動畫短片 — Built 100% by openai/gpt-6.2-sol + E2B VM</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #090b10;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      box-sizing: border-box;
+    }
+    .card {
+      width: 100%;
+      max-width: 1024px;
+      background: #0d1018;
+      border: 1px solid #1e293b;
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid #1e293b;
+      background: #0b0e15;
+    }
+    .title { font-size: 14px; font-weight: 600; }
+    .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #f97316;
+      color: #fff;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 8px;
+    }
+    .btn:hover { background: #fb923c; }
+    video {
+      width: 100%;
+      display: block;
+      background: #000;
+      aspect-ratio: 16 / 9;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div>
+        <div class="title">敦煌 · 莫高千秋 — 歷史科普動畫短片 (1920×1080 · 24fps · 97.9s)</div>
+        <div class="sub">100% Built by openai/gpt-6.2-sol + E2B VM (iqd1fzdx7v05fu9fjqqn7) • Public-Domain Murals + Procedural Art + Mandarin Narration</div>
+      </div>
+      <a class="btn" href="/demos/dunhuang_story.mp4" download="dunhuang_story.mp4">
+        Download 1080p MP4
+      </a>
+    </div>
+    <video src="/demos/dunhuang_story.mp4" controls autoplay playsinline></video>
+  </div>
+</body>
+</html>
