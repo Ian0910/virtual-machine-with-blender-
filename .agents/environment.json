@@ -1,0 +1,9 @@
+{
+  "install": "npm install --no-audit --no-fund",
+  "terminals": [
+    {
+      "name": "Next.js Dev Server",
+      "command": "npm run dev"
+    }
+  ]
+}
